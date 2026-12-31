@@ -30,7 +30,8 @@ priv struct Wishes { count: str, returns: bool, conflict: Conflict, defaults: bo
 /// The form of the answer: `rows`, `one` (an object), `csv`, `geojson` or `plan`, and its content type.
 priv struct Form { name: str, type: str, strip: bool = false, explain: str = "" }
 
-/// What a query reads from, when it is not a table: how the result of a function is shown.
+/// What a function returns, which decides how the answer looks. A table gives rows.
+@derive(Copy)
 priv enum Result { Rows, Row, Value, Values }
 
 priv fn bad_token() -> Refusal { rest_error(401, "PGRST301", "JWT cryptographic operation failed") }
@@ -148,7 +149,7 @@ priv fn planned(plan: str) -> u64 {
     number(p.after.split(",")[0].trim(), 0)
 }
 
-/// The end of a request: runs its statement, and answers.
+/// A request that is ready to run: who asks, what for, and the form of the answer. `columns` are those it writes.
 priv struct Work { who: Caller, schema: str, f: Form, w: Wishes, set: ApiSettings, only_reads: bool, table: str, columns: Vec<str> = [] }
 
 /// Runs `s` after `before`; returns the single row of [[add_answer]], with the total worked out.
@@ -163,9 +164,9 @@ priv fn finish(pool: sql.pg.Pool, work: Work, move before: Vec<Stmt>, move s: St
     let all = run_all(pool, stmts, work.w.take_back && work.set.may_take_back) catch {
         e => {
             if guarded(e) is .Some(n) { fail if work.f.name == "one" { not_one(n) } else { too_many(n) } }
-            if e is .Server(s) {
+            if e is .Server(failure) {
                 // Postgres names the unknown column in one of two ways, for an insert and for an update.
-                let unknown: Option<str> = if s.code == "42703" { work.columns.find({ c => s.message.contains("\"$c\" of relation") || s.message.contains(" pgrst_body.$c ") }) } else { .None }
+                let unknown: Option<str> = if failure.code == "42703" { work.columns.find({ c => failure.message.contains("\"$c\" of relation") || failure.message.contains(" pgrst_body.$c ") }) } else { .None }
                 if unknown is .Some(c) { fail rest_error(400, "PGRST204", "Could not find the '$c' column of '${work.table}' in the schema cache") }
             }
             fail database_error(e, "${work.schema}.${work.table}", work.who.role == "anon")
@@ -286,7 +287,7 @@ priv fn call(pool: sql.pg.Pool, known: Known, req: http.Request, name: str, body
     if is_read { for a in q.arguments { if !given.contains(a.0) { given.push(a.0.clone()) } } }
     else if is_json && q.columns.is_empty() { given = body_columns(listed(doc))? }
     else if is_json { given = written_columns(q, doc)? }
-    let chosen = choose(pool, schema, name, given, whole) catch { Refusal { status, body } => fail Refusal { status, body }, e => fail database_error(e, "$schema.$name", false) }
+    let chosen = choose(pool, known, schema, name, given, whole) catch { Refusal { status, body } => fail Refusal { status, body }, e => fail database_error(e, "$schema.$name", false) }
     let kind: Result = if chosen.is_row { if chosen.is_set { .Rows } else { .Row } } else if chosen.is_set { .Values } else { .Value }
     if w.most.is_some() && !chosen.is_set { fail rest_error(400, "PGRST128", "Function must return SETOF or TABLE when max-affected preference is used with handling=strict") }
 

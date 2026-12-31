@@ -11,10 +11,10 @@ pub struct Relation {
 }
 
 /// What is known of the database, shared by all workers.
-pub struct Known { relations: cache.ShardedCache<str, Relation>, api: ApiSettings }
+pub struct Known { relations: cache.ShardedCache<str, Relation>, functions: cache.ShardedCache<str, Vec<Function>>, api: ApiSettings }
 
-/// How long a relation is reused. Short, because a migration may change it at any time.
-priv const RELATION_TTL_NS: u64 = 1_000_000_000
+/// How long a relation or a function is reused. Short, because a migration may change it at any time.
+priv const KNOWN_TTL_NS: u64 = 1_000_000_000
 
 /// Which column of which table each column of a view shows. Postgres keeps the query of a view as a tree in its
 /// own notation; the replacements that make JSON of it come from PostgREST (see THIRD_PARTY.md).

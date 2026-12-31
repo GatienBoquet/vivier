@@ -33,12 +33,29 @@ The [demo project](demo/supabase) on an 8-core Debian server, which also runs th
 | Current user, 16 connections | 752/s | 11,505/s | 15x |
 | Password sign-in, 16 connections | 34/s | 164/s | 4.8x |
 
-With only 2 cores, the third line is 31x and the gains with 16 connections go from 1.3x to 9.6x.
+With only 2 cores, the third line is 31x and the gains with 16 connections go from 1.3x to 9.6x. These numbers are those
+of version 0.1. On 2 cores, side by side, version 0.2 reads rows at the same speed and calls functions about twice as fast.
 
 Two remarks:
 
 - The first line is large because the work was done in advance. What an agent feels is the third line.
 - One password sign-in gains little: hashing is slow on purpose, in both. Vivier hashes several at once, on all cores.
+
+## How close is it to Supabase?
+
+Supabase tests its JavaScript client against a real server. The same tests, unchanged, against Vivier:
+
+| Tests of | Passed | What fails |
+|---|---:|---|
+| Database (`postgrest-js`) | 262 of 272, 96 % | Only the text next to two status codes, which Blood's web library leaves empty |
+| Storage (`storage-js`) | 60 of 65, 92 % | Resizing images |
+| Auth (`auth-js`) | 94 of 120, 78 % | Passkeys and security keys, acting as an OAuth server, sign-in with Google, RSA signing keys |
+
+Only the tests that need a server and that pass on the real Supabase count. For Auth, the keys of the tests are signed with
+the shared secret of local projects instead of RSA. Run them yourself:
+
+    blood build -o vivier
+    tests/official.py ./vivier ~/vivier-tests
 
 ## What it makes possible
 
@@ -57,7 +74,8 @@ a few minutes, and downloads about 500 MB the first time.
 
 ## Use it with your project
 
-    blood build -o vivier
+Download `vivier-linux-x86_64` from the [releases](https://github.com/GatienBoquet/vivier/releases), or build it with
+`blood build -o vivier`. Then:
 
     # In your project: start the real Supabase once, and turn it into a template. This stops it.
     export SUPABASE_EXPERIMENTAL_STACK_ENABLED=1
@@ -77,9 +95,9 @@ Run it as a normal user, because Postgres refuses root. Make the template again 
 
 | Service | Covered |
 |---|---|
-| REST (PostgREST) | Reads and writes on `public` under row-level security, upserts, counts, `.single()`, functions, JSON paths, `and`/`or`, related tables one level deep. Filters: `eq neq gt gte lt lte like ilike is in`, and `not` |
-| Auth (GoTrue) | Sign-up with or without confirmation, passwords, refresh tokens, PKCE, links and codes by e-mail, address changes, invitations, authenticator apps, administrator routes |
-| Storage | Upload, replace, download, list and remove, under row-level security, with size and type limits |
+| REST (PostgREST) | Reads and writes under row-level security in every schema of the project; all filters, including full-text search and ranges; related tables at any depth, through join tables, views and functions; spreads and aggregates; functions with several versions; upserts, defaults, counts, limits on the rows changed, CSV, GeoJSON and query plans |
+| Auth (GoTrue) | Sign-up with or without confirmation, passwords, refresh tokens, PKCE, links and codes by e-mail, address changes, invitations, accounts without an address, authenticator apps, administrator routes |
+| Storage | Buckets; upload, replace, download (whole or in part), copy, move, list and remove files; signed links to read and to upload; all under row-level security, with size and type limits |
 
 Mails go to the Mailpit of the Supabase CLI, with your own templates. All projects share it.
 
@@ -88,10 +106,9 @@ Mails go to the Mailpit of the Supabase CLI, with your own templates. All projec
 Anything missing answers `501` and says so, rather than guessing.
 
 - **Realtime**, **Edge Functions**, **Studio**, analytics and image transformations. Nothing exists for these.
-- **REST:** schemas other than `public`, related tables more than one level deep, full-text search, and the `match`,
-  `imatch`, `cs`, `cd`, `ov`, range and `isdistinct` filters.
-- **Auth:** OAuth providers, SSO, anonymous users, phone numbers, passkeys, hooks.
-- **Storage:** signed URLs, copy, move, resumable uploads, S3.
+- **REST:** `PUT`, the `Range` header, media types of your own, and headers set by a function.
+- **Auth:** OAuth providers, SSO, linked identities, phone numbers, passkeys and security keys, hooks, and the OAuth server.
+- **Storage:** resumable uploads, S3, and keeping old versions of files.
 - **Postgres itself**, of course: it is Supabase's own build, and it also hashes the passwords.
 
 Also good to know:
@@ -100,7 +117,8 @@ Also good to know:
 - Blood's cryptography is not audited. The API only listens on 127.0.0.1.
 - Clones share the password and the vault key of the template.
 - Eight requests run at once per project. Eight simultaneous password sign-ins make the others wait.
-- Foreign keys are remembered for a second: just after one is renamed, a related table may fail to load.
+- Foreign keys and functions are remembered for a second: just after one is renamed, a request may fail.
+- A full-text search with a language uses the database's own language for the column.
 - Files already in the template's Storage are not copied, only their rows.
 - Stopping `serve` leaves the projects it handed out running.
 - Making a template relies on the experimental native runtime of the Supabase CLI, tested with 3.8.0.
@@ -110,7 +128,7 @@ Also good to know:
     agent ── get ──> vivier serve ── cp --reflink ──> projects/14000/   Postgres on 14000, API on 14001
                                                       projects/14002/   Postgres on 14002, API on 14003
 
-- A template is a cleanly stopped data directory, the command that ran it, and the Auth settings of the project.
+- A template is a cleanly stopped data directory, the command that ran it, and the settings of its REST and Auth services.
 - Each request to the API is one round trip and one transaction, in which Postgres takes the caller's role. Row-level
   security, constraints and JSON output are therefore Postgres's own.
 - Links, codes and challenges are claimed inside that transaction, so that two simultaneous requests cannot both use one.
@@ -120,15 +138,16 @@ Also good to know:
 | `src/pond.blood` | Cloning, starting and stopping projects; the reserve |
 | `src/api/` | REST, Auth and Storage |
 | `tools/make_template.py` | Turns a running Supabase project into a template |
-| `tests/` | Comparison with the real Supabase, collisions, reserve, official client |
+| `tests/` | Comparison with the real Supabase, official tests, collisions, reserve, official client |
 | `bench/` | The measurements above |
 
 ## Tests
 
     blood test          # unit tests
     demo/run.sh         # everything else, against the real Supabase
+    tests/official.py   # Supabase's own tests
 
-`tests/compare.py` asks both APIs the same 153 questions. 141 answers are identical; the 12 others are listed in the
+`tests/compare.py` asks both APIs the same 266 questions. 258 answers are identical; the 8 others are listed in the
 script with the reason, and any other difference fails the test.
 
-[MIT](LICENSE). Vivier is not affiliated with Supabase.
+[MIT](LICENSE), with a part from [PostgREST](THIRD_PARTY.md). Vivier is not affiliated with Supabase.

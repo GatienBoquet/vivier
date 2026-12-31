@@ -101,8 +101,10 @@ pub fn serve(port: u16, db_port: u16, dir: str) needs { Wire, std.sys.Process, s
     defer users.close()
     let admins = pool_for("supabase_admin", db_port, "public,extensions")?
     defer admins.close()
-    let known = Known { relations: cache.ShardedCache.new(cache.Config { max_entries: 4096, ttl_ns: RELATION_TTL_NS }, WORKERS)?, api: api_settings(admins, home.settings) }
+    let kept = cache.Config { max_entries: 4096, ttl_ns: KNOWN_TTL_NS }
+    let known = Known { relations: cache.ShardedCache.new(kept, WORKERS)?, functions: cache.ShardedCache.new(kept, WORKERS)?, api: api_settings(admins, home.settings) }
     defer known.relations.close()
+    defer known.functions.close()
     let workers = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: WAITING },
         workers: std.num.min(WORKERS, http.WorkerPool.max_workers()),

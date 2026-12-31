@@ -7,7 +7,7 @@ pub struct Param { name: str, type: str, read_as: str, required: bool, variadic:
 /// A function: what it returns, whether it only reads, and its parameters.
 pub struct Function { is_set: bool, is_row: bool, is_void: bool, only_reads: bool, table: str, params: Vec<Param> }
 
-// The functions called $2 in the schema $1, or all of them when it is empty. Parameters are separated by \u{3}, and their parts by \u{4}.
+// The functions called NAME in the schema $1. Parameters are separated by \u{3}, and their parts by \u{4}.
 priv const FIND_FUNCTIONS: str = "
 select p.proretset::text, (t.typtype = 'c' or coalesce(p.proargmodes::text[] && '{t,b,o}', false))::text, (p.prorettype = 'void'::regtype)::text,
        (p.provolatile <> 'v')::text, coalesce(c.relname, t.typname)::text, coalesce(a.list, ''), p.proname::text
@@ -18,7 +18,7 @@ select p.proretset::text, (t.typtype = 'c' or coalesce(p.proargmodes::text[] && 
                     idx <= p.pronargs - p.pronargdefaults, coalesce(mode = 'v', false)), chr(3) order by idx),
                   count(*) - count(nullif(name, '')), min(type::regtype::text)
              from unnest(p.proargnames, p.proargtypes, p.proargmodes) with ordinality _(name, type, mode, idx) where type is not null) a(list, unnamed, first)
- where n.nspname = $1 and (p.proname = $2 or $2 = '') and p.prokind = 'f' and r.typname <> 'trigger'
+ where n.nspname = $1 and p.proname = NAME and p.prokind = 'f' and r.typname <> 'trigger'
    and (a.unnamed = 0 or a.unnamed = 1 and p.pronargs = 1 and a.first in ('bytea', 'json', 'jsonb', 'text', 'xml'))
  order by p.pronargs, a.list"
 
@@ -68,12 +68,36 @@ pub fn nearest(name: str, others: Vec<str>, percent: u64) -> Option<str> {
     best
 }
 
+/// The functions with a name, as they were at most a second ago, or as they are now.
+priv fn find_functions(pool: sql.pg.Pool, known: Known, schema: str, name: str, fresh: bool) -> Vec<Function> needs { Wire } fails { pg.Error } {
+    let key = "$schema\n$name"
+    let now = std.time.wall_ns().to_u64()
+    if !fresh {
+        let saved = std.sync.Mutex.with(known.functions.shard_for_str(key), { mut c => c.get_at(key, now) })
+        if move saved is .Some(all) { return all }
+    }
+    let all: Vec<Function> = [read_function(row) for row in run(pool, [stmt(FIND_FUNCTIONS.replace("NAME", "$$2"), [schema.clone(), name.clone()])])?]
+    std.sync.Mutex.with(known.functions.shard_for_str(key), { mut c => { let _ = c.put_at(key.clone(), all.clone(), now) } })
+    all
+}
+
+/// The functions of `all` that fit a call.
+priv fn fitting(all: Vec<Function>, given: Vec<str>, whole: Vec<str>) -> Vec<Function> {
+    let fit: Vec<Function> = [f.clone() for f in all if accepts(f, given)]
+    if !fit.is_empty() { return fit }
+    [f.clone() for f in all if f.params.len() == 1 && f.params[0].name.is_empty() && whole.contains(f.params[0].type)]
+}
+
 /// Chooses the function `schema.name` for the arguments `given`. `whole` lists the types of a single unnamed
 /// parameter that could take the whole body.
-priv fn choose(pool: sql.pg.Pool, schema: str, name: str, given: Vec<str>, whole: Vec<str>) -> Function needs { Wire } fails { Refusal, pg.Error } {
-    let all: Vec<Function> = [read_function(row) for row in run(pool, [stmt(FIND_FUNCTIONS, [schema.clone(), name.clone()])])?]
-    let fit: Vec<Function> = [f.clone() for f in all if accepts(f, given)]
-    if fit.is_empty() { fit = [f.clone() for f in all if f.params.len() == 1 && f.params[0].name.is_empty() && whole.contains(f.params[0].type)] }
+priv fn choose(pool: sql.pg.Pool, known: Known, schema: str, name: str, given: Vec<str>, whole: Vec<str>) -> Function needs { Wire } fails { Refusal, pg.Error } {
+    let all = find_functions(pool, known, schema, name, false)?
+    let fit = fitting(all, given, whole)
+    if fit.len() != 1 {
+        // A migration may just have changed them.
+        all = find_functions(pool, known, schema, name, true)?
+        fit = fitting(all, given, whole)
+    }
     if fit.len() == 1 { return fit[0].clone() }
     if fit.len() > 1 {
         let ways: Vec<str> = []
@@ -86,7 +110,7 @@ priv fn choose(pool: sql.pg.Pool, schema: str, name: str, given: Vec<str>, whole
     let long = if given.is_empty() { " without parameters" } else { " with parameter${if given.len() > 1 { "s" } else { "" }} $list" }
     let or_whole = if whole.contains("json") { " or with a single unnamed json/jsonb parameter" } else { "" }
     let hint: Option<str> = if all.is_empty() {
-        let others = [row[6].clone() for row in run(pool, [stmt(FIND_FUNCTIONS, [schema.clone(), ""])])?]
+        let others = [row[6].clone() for row in run(pool, [stmt(FIND_FUNCTIONS.replace("NAME", "p.proname"), [schema.clone()])])?]
         nearest(name, others, 75)
     } else {
         let others: Vec<str> = []
