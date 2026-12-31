@@ -26,7 +26,8 @@ priv fn own_metadata(req: http.Request) -> str {
 priv fn read_upload(req: http.Request) -> Upload fails { Refusal } {
     let mime = req.header("content-type") ?? "application/octet-stream"
     if !mime.starts_with("multipart/form-data") {
-        return Upload { bytes: req.body_bytes().to_vec(), mime, cache: req.header("cache-control") ?? "no-cache", meta: own_metadata(req), encoding: req.header("content-encoding") ?? "" }
+        let own = own_metadata(req)
+        return Upload { bytes: req.body_bytes().to_vec(), mime, cache: req.header("cache-control") ?? "no-cache", meta: if own.is_empty() { "{}" } else { own }, encoding: req.header("content-encoding") ?? "" }
     }
     let boundary = std.text.split_once(mime, "boundary=") catch { NotFound => fail bad_form() }
     read_form(req.body_bytes(), boundary.after.split(";")[0].replace("\"", "").trim())?

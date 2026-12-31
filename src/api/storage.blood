@@ -54,11 +54,11 @@ fn storage(s: Store, req: http.Request, path: str, body: str) -> http.Response n
     if s.files.is_empty() { fail unsupported("Storage without a directory") }
     let method = req.method()
     let is_read = method is .Get || method is .Head
-    let missing = unsupported("this Storage endpoint")
     if path == "bucket" || path.starts_with("bucket/") {
         return buckets(s, caller(req, s.now) ?? fail no_token(), req, if path == "bucket" { "" } else { path["bucket/".len()..path.len()].clone() }, body)?
     }
-    let tail = std.text.strip_prefix(path, "object/") catch { NotFound => fail missing }
+    if path.starts_with("render/") { fail unsupported("resizing images") }
+    let tail = std.text.strip_prefix(path, "object/") catch { NotFound => fail unsupported("this Storage endpoint") }
     let word = tail.split("/")[0].clone()
     let rest = std.text.strip_prefix(tail, "$word/") catch { NotFound => "" }
 
@@ -83,7 +83,7 @@ fn storage(s: Store, req: http.Request, path: str, body: str) -> http.Response n
             _ => write(s, who, word, rest, req)?
         }
         .Put => write(s, who, word, rest, req)?
-        _ => fail missing
+        _ => fail unsupported("this Storage endpoint")
     }
 }
 

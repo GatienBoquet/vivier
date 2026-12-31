@@ -21,8 +21,12 @@ priv fn sign_reads(s: Store, who: Caller, path: str, body: str) -> http.Response
             let all = c.field("paths")?
             while all.next_elem()? is .Some(x) { names.push(x.as_str()?) }
         }
+        if c.opt_field("transform")? is .Some(t) {
+            let wishes = t
+            if wishes.next_field()? is .Some(_) { fail unsupported("resizing images") }
+        }
         (c.field("expiresIn")?.as_i64()?, names)
-    } catch { _ => fail bad_request("body must have required property 'expiresIn'") }
+    } catch { Refusal { status, body } => fail Refusal { status, body }, _ => fail bad_request("body must have required property 'expiresIn'") }
     if seconds < 1 { fail bad_request("body/expiresIn must be >= 1") }
     let rows = run(s.users, [become(who, true), stmt("select name from storage.objects where bucket_id = $1 and name = any($2) and archived_at is null",
         [bucket.clone(), pg.encode_text_array([.Some(n.clone()) for n in names])])])?
