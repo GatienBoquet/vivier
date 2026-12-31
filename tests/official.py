@@ -8,7 +8,7 @@ runs use again. Port 54321 must be free, because the tests call it.
 
 Many of these tests never call a server. They are found by running all of them against one that refuses every request,
 and do not count. A test that fails on the real Supabase does not count either."""
-import http.server, json, os, re, shutil, signal, subprocess, sys, threading
+import http.server, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SOURCE, COMMIT, PNPM, CLI = 'https://github.com/supabase/supabase-js', '85e9a78', '11.1.2', '3.8.0'
@@ -21,6 +21,15 @@ def run(*command, cwd=None, check=True):
     done = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV)
     if check and done.returncode:
         sys.exit(f"Failed: {' '.join(command)}\n" + done.stdout.decode(errors='replace')[-3000:])
+
+
+def free(port):
+    with socket.socket() as probe:
+        try:
+            probe.bind(('127.0.0.1', port))
+            return True
+        except OSError:
+            return False
 
 
 class Refuse(http.server.BaseHTTPRequestHandler):
@@ -88,6 +97,11 @@ class Project:
         shutil.rmtree(self.clones, ignore_errors=True)
         os.mkdir(self.clones)
         run(sys.executable, f'{REPO}/tools/make_template.py', self.supabase, self.folder, self.template)
+        # Linux lends ports of this range to outgoing connections, for a moment.
+        for _ in range(60):
+            if free(PORT - 1) and free(PORT):
+                break
+            time.sleep(.5)
         run(vivier, 'once', self.template, self.clones, str(PORT - 1))
         try:
             return self.jest('vivier')
