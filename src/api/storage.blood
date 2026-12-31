@@ -1,0 +1,173 @@
+/// The part of the Storage service that apps use for pictures and files: upload, read, list and remove,
+/// under the row-level security of `storage.objects`. Contents are files named after their version.
+namespace vivier.api
+
+/// What a Storage route works with: connections that act as the caller, and as an administrator.
+priv struct Store { users: view sql.pg.Pool, admins: view sql.pg.Pool, files: str }
+
+priv fn no_object() -> Refusal { storage_error(404, "NoSuchKey", "not_found", "Object not found") }
+priv fn no_bucket() -> Refusal { storage_error(404, "NoSuchBucket", "Bucket not found", "Bucket not found") }
+priv fn denied() -> Refusal { storage_error(403, "AccessDenied", "Unauthorized", "new row violates row-level security policy") }
+priv fn duplicate() -> Refusal { storage_error(409, "KeyAlreadyExists", "Duplicate", "The resource already exists") }
+priv fn bad_request(message: str) -> Refusal { storage_error(400, "InvalidRequest", "Error", message) }
+priv fn no_disk() -> Refusal { storage_error(500, "InternalError", "Internal", "Could not write the file") }
+
+/// Deletes the content of a version, which nothing refers to any more. Another request may have done it.
+priv fn drop_file(s: Store, version: str) needs { std.sys.Fs } {
+    if is_uuid(version) { std.sys.Fs.remove("${s.files}/$version") catch { std.sys.IoError { .. } => {} } }
+}
+
+priv const UNSUPPORTED: [str; 7] = ["public", "sign", "upload", "info", "copy", "move", "list-v2"]
+
+/// Answers one Storage request.
+fn storage(s: Store, req: http.Request, path: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    if s.files.is_empty() { fail unsupported("Storage without a directory") }
+    let tail = std.text.strip_prefix(path, "object/") catch { NotFound => fail unsupported("this Storage endpoint") }
+    let method = req.method()
+    let is_read = method is .Get || method is .Head
+    let word = tail.split("/")[0].clone()
+    let rest = std.text.strip_prefix(tail, "$word/") catch { NotFound => "" }
+    if word == "public" && is_read { return read(s, .None, rest, req)? }
+    if UNSUPPORTED.any({ w => w == word }) { fail unsupported("this Storage endpoint") }
+
+    let .Some(who) = caller(req, now) else { fail storage_error(403, "InvalidJWT", "Unauthorized", "Invalid Compact JWS") }
+    match method {
+        .Get | .Head => read(s, .Some(who), if word == "authenticated" { rest } else { tail }, req)?
+        .Delete => remove(s, who, word, rest, body)?
+        .Post if word == "list" => list(s, who, rest, body)?
+        .Post | .Put => write(s, who, word, rest, req)?
+        _ => fail unsupported("this Storage endpoint")
+    }
+}
+
+/// Answers with the content of an object, as somebody or as anyone when its bucket is public.
+priv fn read(s: Store, who: Option<Caller>, path: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let place = std.text.split_once(path, "/") catch { NotFound => fail no_object() }
+    let find = "select o.version, coalesce(o.metadata->>'mimetype', ''), coalesce(o.metadata->>'cacheControl', ''), coalesce(o.metadata->>'eTag', '')
+                  from storage.objects o where o.bucket_id = $1 and o.name = $2 and o.archived_at is null"
+    let object = stmt(find, [place.before.clone(), place.after.clone()])
+    if who.is_none() && run(s.admins, [stmt("select 1 from storage.buckets where id = $1 and public", [place.before.clone()])])?.is_empty() { fail no_bucket() }
+    let seen = ""
+    loop {
+        let rows = if who is .Some(w) { run(s.users, [become(w, true), object.clone()])? } else { run(s.admins, [object.clone()])? }
+        if rows.is_empty() || rows[0][0] == seen { fail no_object() }
+        let r = rows[0]
+        seen = r[0].clone()
+        if !is_uuid(seen) { fail no_object() }
+        // An upload may replace the file between the two reads: look again, unless nothing changed.
+        let bytes = std.sys.Fs.read("${s.files}/$seen") catch { std.sys.IoError { .. } => continue }
+        let is_same = !r[3].is_empty() && (req.header("if-none-match") ?? "") == r[3]
+        let answer = if is_same { http.Response.empty(304) } else { http.Response.bytes(200, bytes).with_content_type(if r[1].is_empty() { "application/octet-stream" } else { r[1] }) }
+        if std.bytes.find(req.query(), 0, req.query().len(), b"download") < req.query().len() { answer = answer.with_header("Content-Disposition", "attachment") }
+        return answer.with_header("Cache-Control", if r[2].is_empty() { "no-cache" } else { r[2] }).with_header("ETag", r[3])
+    }
+}
+
+/// Removes one object, or those that the body lists.
+priv fn remove(s: Store, who: Caller, bucket: str, name: str, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let names: Vec<Option<str>> = []
+    if name.is_empty() {
+        try {
+            let all = std.json.Cursor.new(std.bytes.of_str(body)).field("prefixes")?
+            while all.next_elem()? is .Some(x) { names.push(.Some(x.as_str()?)) }
+        } catch { _ => fail bad_request("body must have required property 'prefixes'") }
+    } else { names.push(.Some(name.clone())) }
+    let rows = run(s.users, [become(who, false), stmt("
+        with d as (
+          delete from storage.objects where bucket_id = $1 and name = any($2)
+          returning name, bucket_id, owner, owner_id, version, id, updated_at, created_at, last_accessed_at, metadata,
+                    user_metadata, archived_at, is_delete_marker, is_versioned
+        ) select coalesce(json_agg(d), '[]')::text, coalesce(string_agg(version, ','), '') from d", [bucket.clone(), pg.encode_text_array(names)])])?
+    for v in rows[0][1].split(",") { drop_file(s, v) }
+    if name.is_empty() { return reply(200, rows[0][0].clone()) }
+    if rows[0][0] == "[]" { fail no_object() }
+    reply(200, "{\"message\":\"Successfully deleted\"}")
+}
+
+/// Creates an object, or replaces it when the caller asks for that.
+priv fn write(s: Store, who: Caller, bucket: str, name: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    if name.is_empty() || name.len() > 1024 || name.contains("//") || name.starts_with("/") { fail storage_error(400, "InvalidKey", "InvalidKey", "Invalid key: $name") }
+    let rows = run(s.admins, [stmt("
+        select coalesce(file_size_limit, 0)::text, coalesce(array_to_string(allowed_mime_types, ','), ''),
+               coalesce((select version from storage.objects where bucket_id = b.id and name = $2 and archived_at is null), '')
+          from storage.buckets b where id = $1", [bucket.clone(), name.clone()])])?
+    if rows.is_empty() { fail no_bucket() }
+    let up = read_upload(req)?
+    let size = up.bytes.len()
+    let limit = number(rows[0][0], 0)
+    if limit > 0 && size > limit { fail storage_error(413, "EntityTooLarge", "Payload too large", "The object exceeded the maximum allowed size") }
+    let mime = up.mime.split(";")[0].trim()
+    if !rows[0][1].is_empty() && !rows[0][1].split(",").any({ t => glob(t, mime) }) { fail storage_error(415, "InvalidMimeType", "invalid_mime_type", "mime type ${up.mime} is not supported") }
+    let old = rows[0][2].clone()
+    let replace = req.method() is .Put || (req.header("x-upsert") ?? "") == "true"
+    if !old.is_empty() && !replace { fail duplicate() }
+    if old.is_empty() && req.method() is .Put { fail no_object() }
+
+    let version = (std.Uuid.v4() catch { _ => fail no_disk() }).text()
+    std.sys.Fs.make_dir_all(s.files) catch { std.sys.IoError { .. } => fail no_disk() }
+    std.sys.Fs.write("${s.files}/$version", up.bytes) catch { std.sys.IoError { .. } => fail no_disk() }
+    errdefer drop_file(s, version)
+    let meta = "jsonb_build_object('eTag', $4::text, 'size', $5::bigint, 'mimetype', $6::text, 'cacheControl', $7::text, 'contentLength', $5::bigint,
+                  'httpStatusCode', 200, 'lastModified', to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))"
+    let owner = "nullif(current_setting('request.jwt.claims')::jsonb->>'sub', '')"
+    let etag = "\"${std.enc.hex_str(std.crypto.md5(up.bytes))}\""
+    // Another upload may write the same object first: look again, and replace what is there now.
+    loop {
+        let values: Vec<str> = [bucket.clone(), name.clone(), version.clone(), etag.clone(), "$size", up.mime.clone(), up.cache.clone(), up.meta.clone()]
+        // No `returning` on insert: a policy may allow writing without reading.
+        let stmts: Vec<Stmt> = if old.is_empty() {
+            [become(who, false), stmt("insert into storage.objects(bucket_id, name, owner, owner_id, version, metadata, user_metadata)
+                                       values ($1, $2, $owner::uuid, $owner, $3, $meta, $8::jsonb)", values), stmt("select 1", [])]
+        } else {
+            values.push(old.clone())
+            [become(who, false), stmt("update storage.objects set version = $3, metadata = $meta, user_metadata = $8::jsonb,
+                                              owner = $owner::uuid, owner_id = $owner
+                                        where bucket_id = $1 and name = $2 and version = $9 returning 1", values)]
+        }
+        let done = !(run(s.users, stmts) catch {
+            pg.Error.Server(e) => {
+                if e.code == "42501" { fail denied() }
+                if !e.is_unique() { fail storage_error(500, "DatabaseError", "DatabaseError", e.message) }
+                if !replace { fail duplicate() }
+                []
+            }
+            e => fail e
+        }).is_empty()
+        let now = run(s.admins, [stmt("select id::text, version from storage.objects where bucket_id = $1 and name = $2 and archived_at is null", [bucket.clone(), name.clone()])])?
+        let (id, current) = if now.is_empty() { ("", "") } else { (now[0][0].clone(), now[0][1].clone()) }
+        if done {
+            drop_file(s, old)
+            return reply(200, "{\"Key\":${json_str("$bucket/$name")},\"Id\":\"$id\",\"version\":\"$version\"}")
+        }
+        if current == old { fail denied() }
+        old = current
+    }
+}
+
+/// Lists the objects and folders directly under a prefix.
+priv fn list(s: Store, who: Caller, bucket: str, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let (values, order): (Vec<str>, str) = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        let prefix = c.str_or("prefix", "")?
+        if !prefix.is_empty() && !prefix.ends_with("/") { prefix.push("/") }
+        let (column, way) = ("name", "asc")
+        if c.opt_field("sortBy")? is .Some(by) { column = by.str_or("column", "name")?; way = by.str_or("order", "asc")? }
+        if !["name", "updated_at", "created_at", "last_accessed_at"].any({ c => c == column }) || (way != "asc" && way != "desc") { fail bad_request("") }
+        ([prefix, bucket.clone(), "${std.num.min(c.u64_or("limit", 100)?, 1000)}", "${c.u64_or("offset", 0)?}", c.str_or("search", "")?], "$column $way")
+    } catch { _ => fail bad_request("Invalid list request") }
+    // What follows the next slash belongs to a folder, which only has a name.
+    let rows = run(s.users, [become(who, true), stmt("
+        with o as (
+          select split_part(rest, '/', 1) as name, position('/' in rest) > 0 as is_folder, id, updated_at, created_at, last_accessed_at, metadata, version
+            from (select *, substr(name, length($1::text) + 1) rest from storage.objects
+                   where bucket_id = $2 and starts_with(name, $1::text) and archived_at is null) x
+           where position(lower($5::text) in lower(rest)) > 0
+        ), y as (
+          select name, id, updated_at, created_at, last_accessed_at, metadata, version from o where not is_folder
+          union all select distinct name, null::uuid, null::timestamptz, null::timestamptz, null::timestamptz, null::jsonb, null from o where is_folder
+        ), z as (select * from y order by $order limit $3::bigint offset $4::bigint)
+        select coalesce(json_agg(jsonb_build_object('name', name, 'id', id, 'updated_at', updated_at, 'created_at', created_at,
+                 'last_accessed_at', last_accessed_at, 'metadata', metadata, 'version', version, 'archived_at', null,
+                 'is_delete_marker', case when id is not null then false end, 'is_versioned', case when id is not null then false end) order by $order), '[]')::text from z", values)])?
+    reply(200, rows[0][0].clone())
+}

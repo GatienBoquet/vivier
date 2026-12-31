@@ -1,0 +1,11 @@
+namespace vivier
+
+test "placeholders are filled" {
+    assert expand("@ROOT@/data:@PORT@", "/x/5", 5) == "/x/5/data:5"
+}
+
+test "only a ready postmaster counts" {
+    assert is_ready("1\n/d\n0\n5\n/s\n127.0.0.1\n 1 2\nready   \n")
+    assert !is_ready("1\n/d\n0\n5\n/s\n127.0.0.1\n 1 2\nstarting\n")
+    assert !is_ready("")
+}

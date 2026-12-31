@@ -1,0 +1,12 @@
+namespace vivier.qr
+
+test "correction bytes match the example of ISO 18004" {
+    // Annex I: the number 01234567 as version 1, level M.
+    let data: Vec<u64> = [0x10, 0x20, 0x0C, 0x56, 0x61, 0x80, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11]
+    assert correction(data, 10) == [0xA5, 0x24, 0xD4, 0xC1, 0xED, 0x36, 0xC7, 0x87, 0x2C, 0x55]
+}
+
+test "a text that does not fit gives an empty image" {
+    assert svg("x".repeat(271)).contains("path")
+    assert !svg("x".repeat(272)).contains("path")
+}

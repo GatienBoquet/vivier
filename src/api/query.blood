@@ -1,0 +1,312 @@
+/// PostgREST's query language, turned into SQL. Identifiers are quoted and values are bound, never spliced.
+namespace vivier.api
+
+/// The most rows one read returns, as in Supabase's default configuration.
+priv const MAX_ROWS: u64 = 1000
+
+/// A related table in `select`: the text that asked for it, its SQL, and the condition for `!inner`.
+pub struct Embed { item: str, sql: str, only: str }
+
+/// A decoded query string: what shapes the result, and the filters.
+pub struct Query {
+    select: str = "", order: str = "", limit: Option<u64> = .None, offset: u64 = 0,
+    filters: Vec<(str, str)> = [], columns: str = "", on_conflict: str = "", embeds: Vec<Embed> = [],
+}
+
+/// What an upsert does with rows that exist.
+@derive(Copy)
+pub enum Conflict { Fail, Merge, Ignore }
+
+/// What a write must return, and do. With `one`, it is cancelled unless it touches exactly one row.
+@derive(Copy)
+pub struct Shape { rows: bool, one: bool, conflict: Conflict }
+
+priv fn bad_query(message: str) -> Refusal { rest_error(400, "PGRST100", message) }
+
+priv fn bad_body() -> Refusal { rest_error(400, "PGRST102", "Empty or invalid json") }
+
+/// Quotes an identifier.
+priv fn ident(name: str) -> str fails { Refusal } {
+    pg.quote_ident(name) catch { _ => fail bad_query("invalid identifier") }
+}
+
+/// Splits on commas that are outside double quotes and parentheses.
+pub fn split_top(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quoted && c == '\\' && i + 1 < s.len() { i += 1 }
+        else if c == '"' { quoted = !quoted }
+        else if !quoted && c == '(' { depth += 1 }
+        else if !quoted && c == ')' && depth > 0 { depth -= 1 }
+        else if !quoted && depth == 0 && c == ',' { out.push(s[start..i].clone()); start = i + 1 }
+        i += 1
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+/// Removes the double quotes and backslashes around a value.
+priv fn unquote(s: str) -> str {
+    if s.len() < 2 || !s.starts_with("\"") || !s.ends_with("\"") { return s.clone() }
+    let out = ""
+    let start: u64 = 1
+    let i: u64 = 1
+    while i < s.len() - 1 {
+        if s.byte(i) == '\\' && i + 1 < s.len() - 1 { out.push(s[start..i]); start = i + 1; i += 1 }
+        i += 1
+    }
+    out.push(s[start..s.len() - 1])
+    out
+}
+
+/// The quoted names of a comma-separated list.
+priv fn names(list: str) -> Vec<str> fails { Refusal } {
+    let out: Vec<str> = []
+    for c in split_top(list) { out.push(ident(unquote(c.trim()))?) }
+    out
+}
+
+/// The SQL and the default name of a column or of a JSON path such as `data->items->0->>url`.
+pub fn path_sql(table: str, path: str) -> (str, str) fails { Refusal } {
+    // Mark the steps that return text, so that one split finds them all.
+    let steps = path.replace("->>", "->\u{1}").split("->")
+    let sql = "$table.${ident(steps[0])?}"
+    let name = steps[0].clone()
+    for i in 1..steps.len() {
+        let as_text = steps[i].starts_with("\u{1}")
+        let step = steps[i].replace("\u{1}", "")
+        if step.is_empty() { fail bad_query("\"failed to parse ($path)\"") }
+        let is_index = !std.bytes.of_str(step).any({ b => b < '0' || b > '9' })
+        sql.push(if as_text { "->>" } else { "->" })
+        sql.push(if is_index { step.clone() } else { pg.quote_literal(step) catch { _ => fail bad_query("invalid JSON path") } })
+        if !is_index { name = step }
+    }
+    (sql, name)
+}
+
+/// Turns `select=a,b:c,d::text` into a column list for `table`, already quoted. Related tables must
+/// have been resolved into `embeds`.
+pub fn columns(table: str, spec: str, embeds: Vec<Embed>) -> str fails { Refusal } {
+    if spec.trim().is_empty() { return "$table.*" }
+    let out: Vec<str> = []
+    for raw in split_top(spec) {
+        let item = raw.trim()
+        if item == "*" { out.push("$table.*"); continue }
+        if item.contains("(") {
+            let known = embeds.find({ e => e.item == item }) ?? fail unsupported("this embedded table")
+            out.push(known.sql.clone())
+            continue
+        }
+        let cast = ""
+        if (try std.text.rsplit_once(item, "::")) is .Ok(p) { item = p.before.clone(); cast = p.after.clone() }
+        let alias = ""
+        if (try std.text.split_once(item, ":")) is .Ok(p) { alias = p.before.clone(); item = p.after.clone() }
+        let (col, name) = path_sql(table, item)?
+        if !cast.is_empty() { col = "($col)::${ident(cast)?}" }
+        out.push("$col as ${ident(if alias.is_empty() { name } else { alias })?}")
+    }
+    std.text.join(out, ", ")
+}
+
+/// Adds one `column=op.value` filter.
+pub fn add_filter(mut s: Stmt, table: str, column: str, spec: str) fails { Refusal } {
+    let is_path = column.contains("->")
+    if !is_path && column.contains(".") { fail rest_error(400, "PGRST108", "'$column' is not an embedded resource in this request") }
+    let bad = bad_query("\"failed to parse filter ($spec)\"")
+    let (path, _) = path_sql(table, column)?
+    let col = if is_path { "($path)" } else { path }
+    let rest = spec.clone()
+    if (try std.text.strip_prefix(rest, "not.")) is .Ok(tail) { s.text.push("not "); rest = tail.clone() }
+    let parts = std.text.split_once(rest, ".") catch { NotFound => fail bad }
+    let value = parts.after.clone()
+    let sign = match parts.before {
+        "eq" => "=", "neq" => "<>", "gt" => ">", "gte" => ">=", "lt" => "<", "lte" => "<=",
+        "like" | "ilike" => { value = value.replace("*", "%"); parts.before.clone() }
+        "is" => {
+            if value != "null" && value != "true" && value != "false" && value != "unknown" { fail bad }
+            s.text.push("$col is $value")
+            return
+        }
+        "in" => {
+            if !value.starts_with("(") || !value.ends_with(")") { fail bad }
+            let inner = value[1..value.len() - 1]
+            let items: Vec<Option<str>> = if inner.is_empty() { [] } else { [.Some(unquote(v)) for v in split_top(inner)] }
+            s.text.push("$col = any(")
+            s.bind(pg.encode_text_array(items))
+            s.text.push(")")
+            return
+        }
+        "match" | "imatch" | "isdistinct" | "fts" | "plfts" | "phfts" | "wfts" | "cs" | "cd" | "ov" | "sl" | "sr" | "nxr" | "nxl" | "adj" => fail unsupported("the filter operator '${parts.before}'")
+        _ => fail Refusal { status: 400, body: "{\"code\":\"PGRST100\",\"details\":${json_str("unexpected \"${rest[0..1]}\" expecting \"not\" or operator (eq, gt, ...)")},\"hint\":null,\"message\":${json_str("\"failed to parse filter ($spec)\" (line 1, column 1)")}}" }
+    }
+    s.text.push("$col $sign ")
+    s.bind(value)
+}
+
+/// Adds a condition of a logic tree, such as `or(a.eq.1,not.and(b.gt.2,c.is.null))`.
+pub fn add_logic(mut s: Stmt, table: str, item: str) fails { Refusal } {
+    let bad = bad_query("\"failed to parse logic tree ($item)\"")
+    let rest = item.clone()
+    let negated = rest.starts_with("not.and(") || rest.starts_with("not.or(")
+    if negated { rest = rest[4..rest.len()].clone() }
+    let joiner = if rest.starts_with("and(") { " and " } else if rest.starts_with("or(") { " or " } else { "" }
+    if joiner.is_empty() {
+        let parts = std.text.split_once(rest, ".") catch { NotFound => fail bad }
+        let spec = parts.after.clone()
+        // A value may be quoted here, because commas and parentheses have a meaning.
+        if (try std.text.split_once(spec, ".\"")) is .Ok(q) { spec = "${q.before}.${unquote("\"${q.after}")}" }
+        add_filter(mut s, table, parts.before, spec)?
+        return
+    }
+    if !rest.ends_with(")") { fail bad }
+    s.text.push(if negated { "not (" } else { "(" })
+    let items = split_top(rest[joiner.trim().len() + 1..rest.len() - 1])
+    for i in 0..items.len() {
+        if i > 0 { s.text.push(joiner) }
+        add_logic(mut s, table, items[i].trim())?
+    }
+    s.text.push(")")
+}
+
+/// The `order` clause for `order=a.desc.nullslast,b`.
+pub fn order_by(table: str, spec: str) -> str fails { Refusal } {
+    let out: Vec<str> = []
+    for item in split_top(spec) {
+        let parts = item.split(".")
+        let (one, _) = path_sql(table, parts[0].trim())?
+        for i in 1..parts.len() {
+            one.push(match parts[i].trim() {
+                "asc" => " asc", "desc" => " desc", "nullsfirst" => " nulls first", "nullslast" => " nulls last",
+                _ => fail bad_query("\"failed to parse order ($spec)\"")
+            })
+        }
+        out.push(one)
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn decode(text: str) -> str fails { Refusal } {
+    let out = ""
+    std.url.decode_component(text, mut out) catch { std.Malformed { .. } => fail bad_query("bad escape in the query") }
+    out
+}
+
+/// Reads a query string.
+pub fn parse_query(raw: str) -> Query fails { Refusal } {
+    let q = Query {}
+    for pair in raw.split("&") {
+        if pair.is_empty() { continue }
+        let (left, right) = if (try std.text.split_once(pair, "=")) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (pair.clone(), "") }
+        let key = decode(left)?
+        let value = decode(right)?
+        match key {
+            "select" => q.select = value
+            "order" => q.order = value
+            "limit" => q.limit = .Some(std.num.parse_u64(value) catch { _ => fail bad_query("bad limit") })
+            "offset" => q.offset = std.num.parse_u64(value) catch { _ => fail bad_query("bad offset") }
+            "columns" => q.columns = value
+            "on_conflict" => q.on_conflict = value
+            _ => q.filters.push((key, value))
+        }
+    }
+    q
+}
+
+/// Adds the conditions, if any. Without one there is no `where` at all: Supabase loads the `safeupdate`
+/// extension, which then refuses to change every row of a table.
+priv fn add_where(mut s: Stmt, table: str, q: Query) fails { Refusal } {
+    let joiner = " where "
+    for e in q.embeds { if !e.only.is_empty() { s.text.push("$joiner${e.only}"); joiner = " and " } }
+    for f in q.filters {
+        s.text.push(joiner)
+        joiner = " and "
+        match f.0 {
+            "or" | "and" | "not.or" | "not.and" => add_logic(mut s, table, "${f.0}${f.1}")?
+            _ => add_filter(mut s, table, f.0, f.1)?
+        }
+    }
+}
+
+/// Adds the order and the page.
+priv fn add_page(mut s: Stmt, table: str, q: Query) fails { Refusal } {
+    if !q.order.is_empty() { s.text.push(" order by ${order_by(table, q.order)?}") }
+    s.text.push(" limit ")
+    s.bind("${std.num.min(q.limit ?? MAX_ROWS, MAX_ROWS)}")
+    s.text.push(" offset ")
+    s.bind("${q.offset}")
+}
+
+/// The column names shared by every object of a JSON array.
+pub fn body_columns(rows: str) -> Vec<str> fails { Refusal } {
+    let first: Option<Vec<str>> = .None
+    try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(rows))
+        while doc.next_elem()? is .Some(item) {
+            let row = item
+            let keys: Vec<str> = []
+            while row.next_field()? is .Some(f) { keys.push(f.key_str()?) }
+            keys.sort()
+            if first is .Some(f) { if f != keys { fail rest_error(400, "PGRST102", "All object keys must match") } }
+            else { first = .Some(keys) }
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_body()
+        Refusal { status, body } => fail Refusal { status, body }
+    }
+    first ?? []
+}
+
+/// The SQL of a read. Its single row holds the JSON, the number of rows, and the total.
+priv fn read_sql(name: str, q: Query, count: bool) -> Stmt fails { Refusal } {
+    let t = ident(name)?
+    let s = stmt("with q as (select ${columns(t, q.select, q.embeds)?} from \"public\".$t", [])
+    add_where(mut s, t, q)?
+    add_page(mut s, t, q)?
+    s.text.push(")")
+    if count {
+        s.text.push(", c as (select count(*) n from \"public\".$t")
+        add_where(mut s, t, q)?
+        s.text.push(")")
+    }
+    s.text.push(" select coalesce(json_agg(q), '[]')::text, count(*)::text, ${if count { "(select n::text from c)" } else { "null" }} from q")
+    s
+}
+
+/// The SQL of a write, whose single row is that of [[read_sql]].
+priv fn write_sql(method: http.Method, name: str, q: Query, body: str, shape: Shape) -> Stmt fails { Refusal } {
+    let t = ident(name)?
+    let target = "\"public\".$t"
+    let s = stmt("with q as (", [])
+    if method is .Delete { s.text.push("delete from $target") } else {
+        let is_list = body.trim().starts_with("[")
+        let doc = if is_list { body.clone() } else { "[$body]" }
+        let cols: Vec<str> = []
+        if q.columns.is_empty() { for c in body_columns(doc)? { cols.push(ident(c)?) } } else { cols = names(q.columns)? }
+        let list = std.text.join(cols, ", ")
+        if method is .Patch {
+            if is_list || cols.is_empty() { fail bad_body() }
+            s.text.push("update $target set ${std.text.join(["$c = _body.$c" for c in cols], ", ")} from json_populate_recordset(null::$target, ")
+            s.bind(doc)
+            s.text.push("::json) _body")
+        } else if cols.is_empty() { s.text.push("insert into $target default values") } else {
+            s.text.push("insert into $target ($list) select $list from json_populate_recordset(null::$target, ")
+            s.bind(doc)
+            s.text.push("::json)")
+            if !(shape.conflict is .Fail) {
+                let act = if shape.conflict is .Merge { "update set ${std.text.join(["$c = excluded.$c" for c in cols], ", ")}" } else { "nothing" }
+                s.text.push(" on conflict (${std.text.join(names(q.on_conflict)?, ", ")}) do $act")
+            }
+        }
+    }
+    if !(method is .Post) { add_where(mut s, t, q)? }
+    // Without `returning <columns>` a caller needs no select policy, as with PostgREST.
+    s.text.push(if shape.rows { " returning ${columns(t, q.select, q.embeds)?}) select coalesce(json_agg(q), '[]')::text" } else { " returning 1) select ''" })
+    // Dividing by zero cancels the transaction.
+    s.text.push(", count(*)::text, ${if shape.one { "case when count(*) <> 1 then 1 / (count(*) - count(*)) end" } else { "null" }}::text from q")
+    s
+}

@@ -1,0 +1,99 @@
+/// Related tables in `select`, joined by their foreign keys.
+namespace vivier.api
+
+/// A related table: its name, whether at most one of its rows matches, and the join.
+pub struct Relation { table: str, to_one: bool, on: str }
+
+/// The relations found lately, shared by all workers.
+pub struct Relations { found: cache.ShardedCache<str, Relation> }
+
+/// How long a relation is reused. Short, because a migration may change it at any time.
+priv const RELATION_TTL_NS: u64 = 1_000_000_000
+
+// $1 is the table, $2 the target (a table, a constraint or a column) and $3 the hint. In `on`, the related
+// table goes by its name after a tilde, so that a table may be related to itself.
+priv const FIND_RELATION: str = "
+with this as (
+  select oid from pg_class where relname = $1 and relnamespace = 'public'::regnamespace
+), keys as (
+  select c.*, c.conrelid = this.oid as to_one,
+         case when c.conrelid = this.oid then c.confrelid else c.conrelid end as other,
+         (select string_agg(a.attname, ',') from pg_attribute a
+           where a.attrelid = c.conrelid and a.attnum = any(c.conkey)) as cols
+    from pg_constraint c, this
+   where c.contype = 'f' and this.oid in (c.conrelid, c.confrelid)
+)
+select o.relname,
+       (k.to_one or exists (
+         select 1 from pg_index i
+          where i.indrelid = k.conrelid and i.indisunique and i.indpred is null
+            and (select array_agg(x order by x) from unnest(i.indkey::int2[]) x)
+              = (select array_agg(x order by x) from unnest(k.conkey) x)))::text,
+       (select string_agg(format('%I.%I = %I.%I',
+                 '~' || o.relname, case when k.to_one then there.attname else here.attname end,
+                 $1, case when k.to_one then here.attname else there.attname end), ' and ')
+          from unnest(k.conkey, k.confkey) pair(here, there)
+          join pg_attribute here on here.attrelid = k.conrelid and here.attnum = pair.here
+          join pg_attribute there on there.attrelid = k.confrelid and there.attnum = pair.there)
+  from keys k join pg_class o on o.oid = k.other
+ where o.relnamespace = 'public'::regnamespace
+   and (o.relname = $2 or k.conname = $2 or (k.to_one and k.cols = $2))
+   and ($3 = '' or k.conname = $3 or k.cols = $3)"
+
+/// Finds how `table` and `target` are related. Failures are not remembered, so a new foreign key works at once.
+priv fn relation(pool: sql.pg.Pool, known: Relations, table: str, target: str, hint: str) -> Relation needs { Wire } fails { Refusal } {
+    let key = "$table\n$target\n$hint"
+    let now = std.time.wall_ns().to_u64()
+    let saved = std.sync.Mutex.with(known.found.shard_for_str(key), { mut c => c.get_at(key, now) })
+    if move saved is .Some(r) { return r }
+    let rows = run(pool, [stmt(FIND_RELATION, [table.clone(), target.clone(), hint.clone()])]) catch { e => fail database_error(e, table, false) }
+    if rows.is_empty() { fail rest_error(400, "PGRST200", "Could not find a relationship between '$table' and '$target' in the schema cache") }
+    if rows.len() > 1 { fail rest_error(300, "PGRST201", "Could not embed because more than one relationship was found for '$table' and '$target'") }
+    let r = Relation { table: rows[0][0].clone(), to_one: rows[0][1] == "true", on: rows[0][2].clone() }
+    std.sync.Mutex.with(known.found.shard_for_str(key), { mut c => { let _ = c.put_at(key.clone(), r.clone(), now) } })
+    r
+}
+
+/// The text of a single filter with its value, if any, written in place. The value always comes last.
+priv fn inline(s: Stmt) -> str fails { Refusal } {
+    if s.params.is_empty() { return s.text.clone() }
+    let tail = if s.text.ends_with(")") { ")" } else { "" }
+    let .Some(bytes) = s.params[0].bytes else { fail bad_query("invalid value") }
+    let value = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail bad_query("invalid value") }
+    let quoted = pg.quote_literal(value) catch { _ => fail bad_query("invalid value") }
+    "${s.text[0..s.text.len() - "$1".len() - tail.len()]}$quoted$tail"
+}
+
+/// Resolves every `alias:table!hint(columns)` of a select list, one level deep. The filters on a related
+/// table go into its SQL, and leave `q`.
+priv fn resolve(pool: sql.pg.Pool, known: Relations, table: str, mut q: Query) needs { Wire } fails { Refusal } {
+    for raw in split_top(q.select) {
+        let item = raw.trim()
+        let parts = std.text.split_once(item, "(") catch { NotFound => continue }
+        if !item.ends_with(")") { continue }
+        let inner = parts.after[0..parts.after.len() - 1].clone()
+        let head = parts.before.clone()
+        let alias = ""
+        if (try std.text.split_once(head, ":")) is .Ok(p) { alias = p.before.clone(); head = p.after.clone() }
+        let marks = head.split("!")
+        let target = marks[0].clone()
+        if alias.is_empty() { alias = target.clone() }
+        let hint = marks.slice(1, marks.len()).find({ m => m != "inner" && m != "left" }) ?? ""
+
+        let r = relation(pool, known, table, target, hint)?
+        let near = ident("~${r.table}")?
+        let from = "from \"public\".${ident(r.table)?} $near where ${r.on}"
+        let rest: Vec<(str, str)> = []
+        for f in q.filters {
+            let column = std.text.strip_prefix(f.0, "$alias.") catch { NotFound => std.text.strip_prefix(f.0, "$target.") catch { NotFound => "" } }
+            if column.is_empty() { rest.push(f.clone()); continue }
+            let one = stmt("", [])
+            add_filter(mut one, near, column, f.1)?
+            from.push(" and ${inline(one)?}")
+        }
+        q.filters = rest
+        let rows = "(select ${columns(near, inner, [])?} $from) _r"
+        let value = if r.to_one { "(select row_to_json(_r) from $rows)" } else { "(select coalesce(json_agg(_r), '[]') from $rows)" }
+        q.embeds.push(Embed { item, sql: "$value as ${ident(alias)?}", only: if marks.contains("inner") { "exists (select 1 $from)" } else { "" } })
+    }
+}

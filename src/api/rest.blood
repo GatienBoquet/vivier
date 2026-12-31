@@ -1,0 +1,132 @@
+/// The REST service: tables and functions of the `public` schema, under row-level security. Postgres writes
+/// the JSON.
+namespace vivier.api
+
+priv const JSON: str = "application/json; charset=utf-8"
+priv const ONE_OBJECT: str = "application/vnd.pgrst.object+json; charset=utf-8"
+
+priv fn bad_token() -> Refusal { rest_error(401, "PGRST301", "JWT cryptographic operation failed") }
+
+priv fn not_one(details: str) -> Refusal {
+    Refusal { status: 406, body: "{\"code\":\"PGRST116\",\"details\":$details,\"hint\":null,\"message\":\"Cannot coerce the result to a single JSON object\"}" }
+}
+
+/// Whether the caller wants an object rather than a list, as `.single()` does.
+priv fn wants_one(req: http.Request) -> bool { (req.header("accept") ?? "").contains("vnd.pgrst.object") }
+
+priv fn query_of(req: http.Request) -> str fails { Refusal } {
+    std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail bad_query("the query is not UTF-8") }
+}
+
+/// The rows shown, as `Content-Range` writes them.
+priv fn range(offset: u64, shown: u64) -> str { if shown == 0 { "*" } else { "$offset-${offset + shown - 1}" } }
+
+/// Answers with the rows of `list`, a JSON array, or with its only one.
+priv fn send_rows(status: u16, list: str, one: bool, content_range: str) -> http.Response {
+    http.Response.text(status, if one { list[1..list.len() - 1].clone() } else { list.clone() })
+        .with_content_type(if one { ONE_OBJECT } else { JSON })
+        .with_header("Content-Range", content_range)
+}
+
+/// The primary key of a table, as a list of quoted names.
+priv const PRIMARY_KEY: str = "
+select coalesce(string_agg('\"' || a.attname || '\"', ','), '')
+  from pg_index i join pg_class c on c.oid = i.indrelid
+  join pg_attribute a on a.attrelid = c.oid and a.attnum = any(i.indkey)
+ where i.indisprimary and c.relname = $1 and c.relnamespace = 'public'::regnamespace"
+
+/// Answers one table request.
+priv fn rest(pool: sql.pg.Pool, known: Relations, req: http.Request, table: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
+    let .Some(who) = caller(req, now) else { fail bad_token() }
+    let method = req.method()
+    let is_read = method is .Get || method is .Head
+    if !is_read && !(method is .Post) && !(method is .Patch) && !(method is .Delete) { fail unsupported("this method") }
+    if (req.header("accept-profile") ?? req.header("content-profile") ?? "public") != "public" { fail unsupported("schemas other than public") }
+    let q = parse_query(query_of(req)?)?
+    resolve(pool, known, table, mut q)?
+    let prefer = req.header("prefer") ?? ""
+    let one = wants_one(req)
+    let count = is_read && prefer.contains("count=")
+    let rows = is_read || prefer.contains("return=representation")
+
+    let statement = if is_read { read_sql(table, q, count)? } else {
+        let conflict: Conflict = if prefer.contains("resolution=merge-duplicates") { .Merge } else if prefer.contains("resolution=ignore-duplicates") { .Ignore } else { .Fail }
+        if !(conflict is .Fail) && q.on_conflict.is_empty() {
+            q.on_conflict = (run(pool, [stmt(PRIMARY_KEY, [table.clone()])]) catch { e => fail database_error(e, table, false) })[0][0].clone()
+        }
+        write_sql(method, table, q, body, Shape { rows, one, conflict })?
+    }
+    let got = run(pool, [become(who, is_read), statement]) catch {
+        e => { if one && lost(e) { fail not_one("null") }; fail database_error(e, table, who.role == "anon") }
+    }
+    let shown = number(got[0][1], 0)
+    if one && shown != 1 { fail not_one("\"The result contains $shown rows\"") }
+    let total = if count { got[0][2].clone() } else { "*" }
+    let content_range = "${range(q.offset, if is_read || method is .Patch { shown } else { 0 })}/$total"
+    if !rows { return http.Response.empty(if method is .Post { 201 } else { 204 }).with_header("Content-Range", content_range) }
+    let status: u16 = if method is .Post { 201 } else if count && "$shown" != total { 206 } else { 200 }
+    if method is .Head { return http.Response.empty(status).with_content_type(if one { ONE_OBJECT } else { JSON }).with_header("Content-Range", content_range) }
+    send_rows(status, got[0][0], one, content_range)
+}
+
+// The function called $1 that takes the arguments named in $2: whether it returns a set, rows or nothing,
+// the types of the given arguments, and how to pass them.
+priv const FIND_FUNCTION: str = "
+with f as (
+  select p.oid, u.name, u.type
+    from pg_proc p, unnest(coalesce(p.proallargtypes, p.proargtypes::oid[]), p.proargnames,
+                           coalesce(p.proargmodes, array_fill('i'::\"char\", array[p.pronargs]))) u(type, name, mode)
+   where p.pronamespace = 'public'::regnamespace and p.proname = $1 and u.mode in ('i', 'b', 'v') and u.name = any($2)
+)
+select p.proretset::text, (t.typtype = 'c' or p.prorettype = 'record'::regtype)::text, (p.prorettype = 'void'::regtype)::text,
+       coalesce((select string_agg(quote_ident(name) || ' ' || format_type(type, null), ', ') from f where f.oid = p.oid), ''),
+       coalesce((select string_agg(quote_ident(name) || ' => _a.' || quote_ident(name), ', ') from f where f.oid = p.oid), '')
+  from pg_proc p join pg_type t on t.oid = p.prorettype
+ where p.pronamespace = 'public'::regnamespace and p.proname = $1
+   and (select count(*) from f where f.oid = p.oid) = cardinality($2::text[])
+   and cardinality($2::text[]) >= p.pronargs - p.pronargdefaults
+ order by p.pronargs limit 1"
+
+/// Calls a function.
+priv fn call(pool: sql.pg.Pool, req: http.Request, name: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
+    let .Some(who) = caller(req, now) else { fail bad_token() }
+    if !(req.method() is .Post) { fail unsupported("calling a function with this method") }
+    let anon = who.role == "anon"
+    let doc = if body.trim().is_empty() { "{}" } else { body.clone() }
+    let given = body_columns("[$doc]")?
+    let found = run(pool, [stmt(FIND_FUNCTION, [name.clone(), pg.encode_text_array([.Some(g.clone()) for g in given])])]) catch { e => fail database_error(e, "", anon) }
+    if found.is_empty() {
+        let shown = if given.is_empty() { " without parameters" } else { "(${std.text.join(given, ", ")})" }
+        fail rest_error(404, "PGRST202", "Could not find the function public.$name$shown in the schema cache")
+    }
+    let (is_set, is_row, is_void) = (found[0][0] == "true", found[0][1] == "true", found[0][2] == "true")
+    let f = ident(name)?
+    let q = parse_query(query_of(req)?)?
+
+    // `_a` holds the arguments, read from the body with their types, and `r` what the function returns.
+    let s = stmt("with ", [])
+    let source = "\"public\".$f(${found[0][4]}) r"
+    if !given.is_empty() {
+        s.text.push("_a as (select * from json_to_record(")
+        s.bind(doc)
+        s.text.push("::json) as _(${found[0][3]})), ")
+        source = "_a, lateral $source"
+    }
+    if is_row {
+        s.text.push("$f as (select r.* from $source), q as (select ${columns(f, q.select, [])?} from $f")
+        add_where(mut s, f, q)?
+        add_page(mut s, f, q)?
+        s.text.push(") select ${if is_set { "coalesce(json_agg(q), '[]')" } else { "(json_agg(q)->0)" }}::text, count(*)::text from q")
+    } else {
+        s.text.push("q as (select r from $source) select ${if is_set { "coalesce(json_agg(r), '[]')" } else if is_void { "min(r::text)" } else { "(json_agg(r)->0)" }}::text, count(*)::text from q")
+    }
+    let got = run(pool, [become(who, false), s]) catch { e => fail database_error(e, "", anon) }
+    let shown = number(got[0][1], 0)
+    let content_range = "${range(q.offset, shown)}/*"
+    if is_void { return http.Response.no_content().with_header("Content-Range", content_range) }
+    let one = wants_one(req)
+    if one && is_set && shown != 1 { fail not_one("\"The result contains $shown rows\"") }
+    let text = if got[0][0].is_empty() { "null" } else { got[0][0].clone() }
+    if one && !is_set { return http.Response.text(200, text).with_content_type(ONE_OBJECT).with_header("Content-Range", content_range) }
+    send_rows(200, text, one, content_range)
+}

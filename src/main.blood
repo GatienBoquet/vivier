@@ -1,0 +1,81 @@
+/// The command line of Vivier.
+namespace vivier
+
+@derive(cli.Command)
+pub enum Action {
+    /// Keep projects ready, and hand one out per request.
+    Serve(ServeArgs),
+    /// Print the URLs and keys of a ready project.
+    Get(GetArgs),
+    /// Stop and delete a project.
+    Rm(RmArgs),
+    /// Clone and start one project, without a reserve.
+    Once(OnceArgs),
+    /// Serve only the API, for a database that is already running.
+    Api(ApiArgs),
+}
+
+@derive(cli.Command)
+pub struct ServeArgs {
+    @cli.Command(positional: true, help: "made by tools/make_template.py") template: str,
+    @cli.Command(positional: true, help: "where projects are created") root: str,
+    @cli.Command(positional: true, help: "Unix socket to answer on") socket: str,
+    @cli.Command(default: "14000", value_name: "PORT", help: "first database port; each project takes it and the next one. Stay below 32768, where Linux lends ports to other programs") port: u16,
+    @cli.Command(default: "3", value_name: "N", help: "projects to keep ready") count: u64,
+}
+
+@derive(cli.Command)
+pub struct GetArgs {
+    @cli.Command(positional: true) socket: str,
+}
+
+@derive(cli.Command)
+pub struct RmArgs {
+    @cli.Command(positional: true) socket: str,
+    @cli.Command(positional: true, help: "its database port") port: u16,
+}
+
+@derive(cli.Command)
+pub struct OnceArgs {
+    @cli.Command(positional: true) template: str,
+    @cli.Command(positional: true) root: str,
+    @cli.Command(positional: true, help: "database port; the API takes the next one") port: u16,
+}
+
+@derive(cli.Command)
+pub struct ApiArgs {
+    @cli.Command(positional: true) port: u16,
+    @cli.Command(positional: true) db_port: u16,
+    @cli.Command(value_name: "DIR", help: "settings and files of the project; without it, defaults and no Storage") dir: Option<str>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli.run_as<Action>("vivier", "0.1.0") { action =>
+            try {
+                match action {
+                    .Serve(a) => serve(Pond.at(a.template, a.root)?, a.socket, a.port, a.count)?
+                    .Get(a) => std.sys.Stdio.write_out(ask(a.socket, "get")?)?
+                    .Rm(a) => std.sys.Stdio.write_out(ask(a.socket, "rm ${a.port}")?)?
+                    .Once(a) => {
+                        let pond = Pond.at(a.template, a.root)?
+                        launch_mail(pond)?
+                        raise(pond, a.port)?
+                        std.sys.Stdio.write_out(card(a.port))?
+                    }
+                    .Api(a) => {
+                        // Neither is safe outside this machine: the server only listens on 127.0.0.1.
+                        provide { crypto.Unaudited, tls.Disabled, std.tasks.PoolTasks } {
+                            vivier.api.serve(a.port, a.db_port, a.dir ?? "")?
+                        }
+                    }
+                }
+                0
+            } catch {
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("vivier: $path: ${kind.message()}"); 1 }
+                sql.Error.Connection => { std.sys.Stdio.eprintln("vivier: could not connect to the database"); 1 }
+                _ => { std.sys.Stdio.eprintln("vivier: could not start; is the template complete?"); 1 }
+            }
+        }
+    }
+}

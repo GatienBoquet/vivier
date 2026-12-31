@@ -1,0 +1,5 @@
+namespace vivier.api
+
+test "template values are escaped for where they stand" {
+    assert fill("<b>{{ .A }}</b><a href=\"x?q={{ .A }}\">{{ .B }}{{", [("A", "<&/")]) == "<b>&lt;&amp;/</b><a href=\"x?q=%3C%26%2F\">{{"
+}

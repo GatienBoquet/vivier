@@ -1,0 +1,237 @@
+/// Cloning, starting and stopping projects, and the reserve that keeps some ready.
+///
+/// A project is a directory named after its database port. It holds a copy of the template: `data/`
+/// (a cleanly stopped Postgres data directory), `conf/`, `auth.json`, and `args`, with one Postgres
+/// argument per line. The API listens on the port after the database's.
+namespace vivier
+
+/// Where projects are copied from, and where they live.
+pub struct Pond { template: str, root: str }
+
+/// `root` must exist. The servers get its full path, so that they do not depend on the current directory.
+pub fn Pond.at(template: str, root: str) -> Pond needs { std.sys.Fs } fails { std.sys.IoError } {
+    Pond { template: template.clone(), root: std.sys.Fs.resolve(root)? }
+}
+
+/// Projects ready to hand out, by port, and the next port to try.
+priv struct Reserve { ready: Vec<u16>, next: u16 }
+
+/// How long a server may take to start or stop.
+priv const PATIENCE_NS: u64 = 30_000_000_000
+
+priv const SIGQUIT: i32 = 3
+priv const SIGTERM: i32 = 15
+
+priv fn dir_of(root: str, port: u16) -> str { "$root/$port" }
+
+/// Fills the placeholders of one argument of Postgres.
+pub fn expand(arg: str, dir: str, port: u16) -> str { arg.replace("@ROOT@", dir).replace("@PORT@", "$port") }
+
+/// What an agent needs to use a project, as `NAME=value` lines.
+pub fn card(port: u16) -> str {
+    "API_URL=http://127.0.0.1:${port + 1}
+DB_URL=postgresql://postgres:postgres@127.0.0.1:$port/postgres
+PUBLISHABLE_KEY=${vivier.api.PUBLISHABLE_KEY}
+SECRET_KEY=${vivier.api.SECRET_KEY}
+"
+}
+
+/// Whether a `postmaster.pid` says that the server accepts connections (its eighth line).
+pub fn is_ready(pid_file: str) -> bool {
+    let lines = pid_file.lines()
+    lines.len() >= 8 && lines[7].trim() == "ready"
+}
+
+/// The content of a file, or nothing if it does not exist yet.
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => ""
+        std.Malformed { .. } => fail std.sys.io(.Invalid, path)
+        e => fail e
+    }
+}
+
+/// Runs a command, and waits for its end.
+priv fn execute(c: std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = std.sys.Process.run(c) catch {
+        std.sys.Nonzero { .. } => fail std.sys.io(.Invalid, "${c.program} ${std.text.join(c.args, " ")}")
+        e => fail e
+    }
+}
+
+/// Fails once `t` has run too long, or lets a moment pass.
+priv fn pause(t: std.time.Timer, what: str) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if t.elapsed_ns() > PATIENCE_NS { fail std.sys.io(.TimedOut, what) }
+    std.time.sleep(std.time.millis(1))
+}
+
+/// Starts a program that outlives this one. `setsid -f` hands it to init, so nothing has to reap it.
+priv fn detach(argv: Vec<str>, log: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("setsid")
+    std.sys.arg(mut c, "-f")
+    for a in argv { std.sys.arg(mut c, a) }
+    c.stdout = .File { path: log.clone(), append: true }
+    c.stderr = .MergeStdout
+    execute(c)?
+}
+
+/// Copies the template, sharing blocks when the file system can.
+priv fn clone_template(p: Pond, dir: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("cp")
+    for a in ["-a", "--reflink=auto", p.template.clone(), dir.clone()] { std.sys.arg(mut c, a) }
+    execute(c)?
+}
+
+/// Whether something accepts connections on `port`.
+priv fn is_open(port: u16) -> bool needs { std.sys.Net } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let up: Option<()> = try { std.sys.Net.close(std.sys.Net.connect(address, .None)?)? }
+    up.is_some()
+}
+
+/// Whether a project or another program uses `port` or the next one.
+priv fn is_taken(p: Pond, port: u16) -> bool needs { std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Fs.exists(dir_of(p.root, port))? || is_open(port) || is_open(port + 1)
+}
+
+/// Starts the mail catcher that all projects share, unless it already runs. `mail` in the template holds
+/// its SMTP port, then its command.
+pub fn launch_mail(p: Pond) needs { std.sys.Process, std.sys.Fs, std.sys.Net } fails { std.sys.IoError } {
+    let path = "${p.template}/mail"
+    let lines = text_of(path)?.lines()
+    if lines.is_empty() || is_open(std.num.parse_u16(lines[0]) catch { _ => fail std.sys.io(.Invalid, path) }) { return }
+    detach(lines.slice(1, lines.len()), "${p.root}/mail.log")?
+}
+
+/// Clones and starts one project, and waits until it accepts connections.
+pub fn raise(p: Pond, port: u16) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    let dir = dir_of(p.root, port)
+    if is_taken(p, port)? { fail std.sys.io(.Exists, "$dir, or a server on port $port or ${port + 1}") }
+    clone_template(p, dir)?
+    // The files stay, because the logs say what went wrong. The next project takes other ports.
+    errdefer { let _: Option<()> = try stop(dir) }
+    detach([expand(line, dir, port) for line in text_of("$dir/args")?.lines()], "$dir/log")?
+    let t = std.time.Timer.start()
+    while !is_ready(text_of("$dir/data/postmaster.pid")?) {
+        let log = text_of("$dir/log")?
+        if log.contains("Address already in use") { fail std.sys.io(.Exists, "a server on port $port") }
+        if log.contains("FATAL:") { fail std.sys.io(.Invalid, "$dir/log") }
+        pause(t, "$dir/log")?
+    }
+    detach([std.sys.Process.self_path()?, "api", "${port + 1}", "$port", "--dir", dir.clone()], "$dir/api.log")?
+    while !std.sys.Fs.exists("$dir/api.pid")? { pause(t, "$dir/api.log")? }
+}
+
+/// The process named in a pid file of the project, if it still runs. After a restart of the machine the
+/// number may belong to another program, whose command line does not mention the project.
+priv fn running(dir: str, pid_file: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = text_of("$dir/$pid_file")?.lines()
+    if lines.is_empty() { return .None }
+    let pid = std.num.parse_u64(lines[0].trim()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if text_of("/proc/$pid/cmdline")?.contains(dir) { .Some(pid) } else { .None }
+}
+
+/// Stops a project at once.
+priv fn stop(dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let t = std.time.Timer.start()
+    for (pid_file, sig) in [("api.pid", SIGTERM), ("data/postmaster.pid", SIGQUIT)] {
+        while running(dir, pid_file)? is .Some(pid) {
+            // Asking again does no harm, and it may have ended since.
+            std.sys.Process.kill(pid, sig) catch { std.os.Errno { .. } => {} }
+            pause(t, dir)?
+        }
+    }
+}
+
+/// Adds a project to the reserve, on the next pair of ports that nothing uses.
+priv fn grow(p: Pond, mut r: Reserve) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        while is_taken(p, r.next)? { r.next += 2 }
+        let port = r.next
+        r.next += 2
+        raise(p, port) catch {
+            // The system may have lent the port to another program in the meantime.
+            std.sys.IoError { kind: .Exists, .. } => { std.sys.Fs.remove_tree(dir_of(p.root, port))?; continue }
+            e => fail e
+        }
+        r.ready.push(port)
+        return
+    }
+}
+
+/// The text of what was received.
+priv fn received(b: std.bytes.Bytes) -> str fails { std.sys.IoError } { b.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "socket") } }
+
+/// Reads one request, ended by a newline or by the end of the connection.
+priv fn read_line(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    while b.len() <= 4096 && std.sys.Net.recv_upto(fd, mut b, 256)? > 0 {
+        if received(b)?.contains("\n") { break }
+    }
+    received(b)?.trim()
+}
+
+/// Answers one request on `fd`.
+priv fn answer(p: Pond, fd: std.os.Fd, mut r: Reserve) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    let line = read_line(fd)?
+    if line == "get" {
+        if r.ready.is_empty() { grow(p, mut r)? }
+        // A project leaves the reserve only once its card has been sent.
+        std.sys.Net.send(fd, std.bytes.of_str(card(r.ready[0])))?
+        let _ = r.ready.remove(0) catch { _ => 0 }
+        return
+    }
+    let done: Option<()> = try {
+        let port = std.num.parse_u16(std.text.strip_prefix(line, "rm ")?)?
+        let dir = dir_of(p.root, port)
+        if r.ready.contains(port) || !std.sys.Fs.exists("$dir/args")? { fail std.sys.io(.NotFound, dir) }
+        stop(dir)?
+        std.sys.Fs.remove_tree(dir)?
+    }
+    std.sys.Net.send(fd, std.bytes.of_str(if done.is_some() { "ok\n" } else { "error\n" }))?
+}
+
+/// Answers requests from the reserve, and refills it whenever nobody is waiting.
+pub fn serve(p: Pond, socket: str, port: u16, count: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { std.sys.IoError } {
+    // A socket left by a `serve` that was killed answers nobody.
+    let running: Option<()> = try { std.sys.Net.close(std.sys.Unix.connect(socket)?)? }
+    if running.is_some() { fail std.sys.io(.Exists, socket) }
+    if std.sys.Fs.exists(socket)? { std.sys.Fs.remove(socket)? }
+    launch_mail(p)?
+    let r = Reserve { ready: [], next: port }
+    while r.ready.len() < count { grow(p, mut r)? }
+    let listener = std.sys.Unix.listen_with_mode(socket, 64, 0o600)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.write_out("ready $count\n")?
+    // After a failure to refill, such as a full disk, the next request triggers the next try.
+    let stuck = false
+    loop {
+        // With nothing to refill, sleep in accept; otherwise only take a request already waiting.
+        std.sys.Net.set_nonblocking(listener, r.ready.len() < count && !stuck)?
+        let got = try std.sys.Unix.accept(listener)
+        match move got {
+            .Ok(fd) => {
+                stuck = false
+                answer(p, fd, mut r) catch { std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("vivier: a request failed: $path: ${kind.message()}") }
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail e }
+                grow(p, mut r) catch {
+                    std.sys.IoError { kind, path } => { stuck = true; std.sys.Stdio.eprintln("vivier: could not refill the reserve: $path: ${kind.message()}") }
+                }
+            }
+        }
+    }
+}
+
+/// Sends one request to a running `serve`, and returns its answer.
+pub fn ask(socket: str, line: str) -> str needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(socket)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("$line\n"))?
+    let b = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut b, 4096)? > 0 {}
+    received(b)?
+}

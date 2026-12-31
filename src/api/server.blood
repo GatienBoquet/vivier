@@ -1,0 +1,133 @@
+/// Serving REST, Auth and Storage from one process. Several requests run at once, so whatever is used only
+/// once must be claimed in the database.
+namespace vivier.api
+
+/// The most requests worked on at once, each with its own database connection.
+priv const WORKERS: u64 = 8
+
+/// Requests that may wait for a worker before the server answers 503.
+priv const WAITING: u64 = 1024
+
+priv const MAX_BODY: u64 = 52_428_800
+priv const MAX_ANSWER: u64 = 67_108_864
+
+/// Lets any page call the API, as the real local one does. Browsers do not accept `*` for `Authorization`, so
+/// the headers that a page asks for are named back.
+priv fn cors(req: http.Request) -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: ["*"], allow_methods: "GET, HEAD, POST, PATCH, PUT, DELETE, OPTIONS",
+        allow_headers: req.header("access-control-request-headers") ?? "",
+    }
+}
+
+priv fn open_to_pages(req: http.Request, move r: http.Response) -> http.Outcome {
+    req.apply_cors(mut r, cors(req))
+    http.Outcome.Reply(r.with_header("Access-Control-Expose-Headers", "Content-Range, X-Total-Count, Link"))
+}
+
+/// The services, in the order in which routes take their numbers.
+priv const REST: u32 = 0
+priv const FUNCTIONS: u32 = 1
+priv const AUTH: u32 = 2
+priv const STORAGE: u32 = 3
+
+/// The routes. Everything that needs the database goes to a worker; the rest is answered at once.
+priv layer Front: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Route ids must be unique: each method takes four.
+        let base: u32 = 0
+        for m in [http.Method.Get, .Head, .Post, .Patch, .Put, .Delete] {
+            b.add_with_plan(m, "/rest/v1/{table}", base + REST, http.BodyPlan.Worker {})?
+            b.add_with_plan(m, "/rest/v1/rpc/{function}", base + FUNCTIONS, http.BodyPlan.Worker {})?
+            b.add_with_plan(m, "/auth/v1/*path", base + AUTH, http.BodyPlan.Worker {})?
+            b.add_with_plan(m, "/storage/v1/*path", base + STORAGE, http.BodyPlan.Worker {})?
+            base += 4
+        }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.cors_preflight(cors(req)) is .Some(r) { return http.Outcome.Reply(r) }
+        let r = unsupported("this path")
+        open_to_pages(req, reply(r.status, r.body))
+    }
+}
+
+/// The API over two pools: one signs in as PostgREST does, the other as an administrator.
+priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Relations, issuer: str, home: Home): http.WorkerHandler needs { Wire } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let now = std.time.wall_ns() / 1_000_000_000
+        let path = req.param(0) ?? ""
+        let service = meta.route_id % 4
+        // Only uploads may hold something else than text, and they read the bytes themselves.
+        let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => "" }
+        let answer = try {
+            match service {
+                REST => rest(users, known, req, path, body, now)?
+                FUNCTIONS => call(users, req, path, body, now)?
+                AUTH => auth(Auth { pool: admins, set: home.settings, issuer, now }, req, path, body)?
+                _ => storage(Store { users, admins, files: if home.dir.is_empty() { "" } else { "${home.dir}/files" } }, req, path, body, now)?
+            }
+        } catch {
+            Refusal { status, body } => reply(status, body)
+            e => { let r = if service == AUTH { auth_failure(e, path) } else { database_error(e, path, false) }; reply(r.status, r.body) }
+        }
+        open_to_pages(req, answer)
+    }
+}
+
+/// Connections as `user`. Signing in costs several milliseconds, so one is ready before the first request,
+/// and the others are opened when several requests come together.
+priv fn pool_for(user: str, db_port: u16) -> sql.pg.Pool needs { Wire } fails { sql.Error } {
+    let config = pg.Config {
+        host: "127.0.0.1", port: db_port, user: user.clone(), password: "postgres", database: "postgres",
+        sslmode: .Disable, options: "-c search_path=public,extensions",
+    }
+    let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: WORKERS, min_idle: 1 })?
+    errdefer pool.close()
+    let _ = pool.warmup()?
+    pool
+}
+
+/// Serves the API on `port` for the database on `db_port`, until the process is stopped. `dir` holds the
+/// settings (`auth.json`) and files; `api.pid` appears there once the API accepts connections. An empty `dir`
+/// means default settings and no Storage.
+pub fn serve(port: u16, db_port: u16, dir: str) needs { Wire, std.sys.Process, std.tasks.Tasks }
+    fails { sql.Error, std.sys.IoError, http.WorkerLimitExceeded, cache.Error }
+{
+    let home = Home { dir: dir.clone(), settings: read_settings(dir)? }
+    let users = pool_for("authenticator", db_port)?
+    defer users.close()
+    let admins = pool_for("supabase_admin", db_port)?
+    defer admins.close()
+    let known = Relations { found: cache.ShardedCache.new(cache.Config { max_entries: 4096, ttl_ns: RELATION_TTL_NS }, WORKERS)? }
+    defer known.found.close()
+    let workers = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: WAITING },
+        workers: std.num.min(WORKERS, http.WorkerPool.max_workers()),
+        max_response_bytes: MAX_ANSWER,
+    })?
+    defer workers.release()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    if !dir.is_empty() { std.sys.Fs.write_atomic("$dir/api.pid", std.bytes.of_str("${std.sys.Process.pid()}\n"))? }
+
+    let ended: Option<std.sys.IoError> = provide { http.SseHub.None, Back(users, admins, known, "http://127.0.0.1:$port/auth/v1", home) } {
+        scope {
+            let running = fork { workers.run() }
+            defer workers.close()
+            let ended = provide { http.WorkerLane.FromPool(workers) } {
+                provide { Front, http.Ticker.None, http.PipeLane.None } {
+                    try { http.serve_exchange_on(listener, http.ServeOptions { config: http.Config { max_body: MAX_BODY } })?; .None }
+                    catch {
+                        std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path })
+                        _ => .Some(std.sys.io(.Invalid, "two routes conflict"))
+                    }
+                }
+            }
+            workers.close()
+            running.join_ok()
+            ended
+        }
+    }
+    if ended is .Some(e) { fail e }
+}

@@ -1,0 +1,339 @@
+/// The Auth service's routes for people: sign-up, sign-in, links, codes, and their own account.
+namespace vivier.api
+
+/// What an Auth route works with: the administrators' connections, the settings, the address that signs
+/// tokens and starts links, and the time in seconds.
+@derive(Copy)
+priv struct Auth { pool: view sql.pg.Pool, set: view Settings, issuer: view str, now: i64 }
+
+priv fn too_soon() -> Refusal { auth_error(429, "over_email_send_rate_limit", "For security purposes, you can only request this after 0 seconds.") }
+priv fn email_exists() -> Refusal { auth_error(422, "email_exists", "A user with this email address has already been registered") }
+priv fn user_exists() -> Refusal { auth_error(422, "user_already_exists", "User already registered") }
+priv fn no_user() -> Refusal { auth_error(404, "user_not_found", "User not found") }
+priv fn bad_login() -> Refusal { auth_error(400, "invalid_credentials", "Invalid login credentials") }
+priv fn no_flow() -> Refusal { auth_error(404, "flow_state_not_found", "invalid flow state, no valid flow state found") }
+priv fn banned(status: u16) -> Refusal { auth_error(status, "user_banned", "User is banned") }
+priv fn bad_jwt(message: str) -> Refusal { auth_error(403, "bad_jwt", message) }
+priv fn wrong_method() -> Refusal { auth_error(405, "vivier_unsupported", "Method not allowed") }
+
+/// The answer to a database failure that no route expects.
+priv fn auth_failure(e: pg.Error, path: str) -> Refusal {
+    // Only the right to send a mail is claimed without an answer of its own.
+    if lost(e) { return too_soon() }
+    if e is .Server(s) {
+        // Another request took the address, or removed the account, after it was looked up.
+        if s.is_unique() && s.message.contains("users_email") { return if path == "signup" { user_exists() } else { email_exists() } }
+        if s.is_foreign_key() { return no_user() }
+    }
+    auth_error(500, "unexpected_failure", "Database error: ${message_of(e)}")
+}
+
+/// The fields an Auth request may carry.
+priv struct Fields {
+    email: str, phone: str, password: Option<str>, data: str, app: str, redirect: str,
+    kind: str, code: str, hash: str, refresh: str, create: bool,
+    pkce_code: str, verifier: str, challenge: str, challenge_method: str,
+    factor_type: str, factor_name: str, factor_issuer: str, challenge_id: str,
+    confirm: bool, ban: str,
+}
+
+/// The JSON of an object field, or an empty object.
+priv fn object_in(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(d) = c.opt_field(key)? else { return "{}" }
+    if !(d.kind()? is .Object) { return "{}" }
+    let raw = d.raw()?
+    std.text.from_utf8_slice(raw) catch { std.Malformed { at } => fail std.json.Bad { at, expected: "UTF-8", found: .Other } }
+}
+
+/// The text of a field, or "" when it is missing or null.
+priv fn text_in(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { c.str_or(key, "")? }
+
+priv fn read_fields(body: str) -> Fields fails { Refusal } {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(if body.trim().is_empty() { "{}" } else { body }))
+        let data = object_in(c, "data")?
+        Fields {
+            email: text_in(c, "email")?, phone: text_in(c, "phone")?, password: c.opt_str("password")?,
+            data: if data == "{}" { object_in(c, "user_metadata")? } else { data }, app: object_in(c, "app_metadata")?, redirect: text_in(c, "redirect_to")?,
+            // A one-time code is `token` with an address; `code` is that of an authenticator.
+            kind: text_in(c, "type")?, code: if c.opt_field("token")?.is_some() { text_in(c, "token")? } else { text_in(c, "code")? }, hash: text_in(c, "token_hash")?,
+            refresh: text_in(c, "refresh_token")?, create: c.bool_or("create_user", true)?,
+            pkce_code: text_in(c, "auth_code")?, verifier: text_in(c, "code_verifier")?, challenge: text_in(c, "code_challenge")?, challenge_method: text_in(c, "code_challenge_method")?,
+            factor_type: text_in(c, "factor_type")?, factor_name: text_in(c, "friendly_name")?, factor_issuer: text_in(c, "issuer")?, challenge_id: text_in(c, "challenge_id")?,
+            confirm: c.bool_or("email_confirm", false)?, ban: text_in(c, "ban_duration")?,
+        }
+    } catch { std.json.Bad { .. } => fail auth_error(400, "bad_json", "Could not parse request body as JSON") }
+}
+
+/// Refuses an address that could not be one, or could forge a mail header.
+priv fn check_email(e: str) fails { Refusal } {
+    let ok = e.len() > 2 && e.len() < 255 && e.contains("@") && !e.starts_with("@") && !e.ends_with("@")
+    if !ok || std.bytes.of_str(e).any({ c => c <= ' ' || c == '<' || c == '>' || c == '"' || c == 127 }) {
+        fail auth_error(400, "validation_failed", "Unable to validate email address: invalid format")
+    }
+}
+
+priv fn weak(message: str, reason: str) -> Refusal {
+    Refusal { status: 422, body: "{\"code\":422,\"error_code\":\"weak_password\",\"msg\":${json_str(message)},\"weak_password\":{\"reasons\":[\"$reason\"]}}" }
+}
+
+priv fn check_password(p: str, set: Settings) fails { Refusal } {
+    if p.len() < set.min_password { fail weak("Password should be at least ${set.min_password} characters.", "length") }
+    // Groups of required characters are separated by colons.
+    let bytes = std.bytes.of_str(p)
+    for group in set.required.split(":") {
+        if !group.is_empty() && !std.bytes.of_str(group).any({ c => bytes.contains(c) }) {
+            fail weak("Password should contain at least one character of each: ${set.required.replace(":", ", ")}.", "characters")
+        }
+    }
+    // bcrypt ignores what follows byte 72; the real service refuses it too.
+    if bytes.len() > 72 { fail auth_error(422, "validation_failed", "Password cannot be longer than 72 characters") }
+}
+
+/// A parameter of the query, or "".
+priv fn param(query: str, key: str) -> str { std.url.query_param(query, key) catch { _ => "" } }
+
+/// Remembers the application's PKCE challenge until the link is opened. `how` is how it will have signed in.
+priv fn remember(c: Fields, how: str) -> Vec<Stmt> {
+    if c.challenge.is_empty() { return [] }
+    [stmt("insert into auth.flow_state(id, user_id, auth_code, code_challenge_method, code_challenge, provider_type, created_at, updated_at, authentication_method)
+           values (gen_random_uuid(), $UID, gen_random_uuid()::text, lower($1::text)::auth.code_challenge_method, $2, $3, now(), now(), $3)",
+        [if c.challenge_method.is_empty() { "s256" } else { c.challenge_method.clone() }, c.challenge.clone(), how.clone()])]
+}
+
+/// Answers one Auth request.
+fn auth(a: Auth, req: http.Request, path: str, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let method = req.method()
+    let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail auth_error(400, "validation_failed", "The query is not UTF-8") }
+    if path == "health" { return reply(200, "{\"version\":\"vivier\",\"name\":\"GoTrue\",\"description\":\"vivier, a local subset of the Auth API\"}") }
+    if path == "settings" { return reply(200, "{\"external\":{\"email\":true,\"phone\":false},\"disable_signup\":false,\"mailer_autoconfirm\":${a.set.autoconfirm},\"phone_autoconfirm\":true}") }
+    if path == "verify" && method is .Get { return open_link(a, query)? }
+    let c = read_fields(body)?
+    if !c.phone.is_empty() { fail unsupported_auth("phone numbers") }
+    let wanted = param(query, "redirect_to")
+    let redirect = allowed(if wanted.is_empty() { c.redirect } else { wanted }, a.set)
+    if path.starts_with("admin/") || path == "invite" { return admin(a, req, path, query, c, redirect)? }
+    if path == "factors" || path.starts_with("factors/") { return factors(a, req, path, c)? }
+    if method is .Post {
+        match path {
+            "signup" => return reply(200, sign_up(a, c, redirect)?)
+            "token" => return reply(200, sign_in(a, c, param(query, "grant_type"))?)
+            "verify" => return reply(200, redeem(a, c.kind, c.hash, c.email, c.code)? ?? "{\"code\":\"200\",\"msg\":\"Confirmation link accepted. Please proceed to confirm link sent to the other email\"}")
+            "otp" | "magiclink" | "recover" | "resend" => { send_link(a, c, path, redirect)?; return reply(200, "{}") }
+            "logout" => { sign_out(a, me(a, req)?, param(query, "scope"))?; return http.Response.no_content() }
+            _ => {}
+        }
+    }
+    if path == "reauthenticate" && method is .Get {
+        let who = me(a, req)?
+        let u = read_user(a.pool, [prepare(who.uid, "", a.set), issue(.Reauthentication, who.email, false)])?
+        notify(a.set, a.set.reauthentication, u.email, Notice { kind: "reauthentication", hash: "", code: u.code.clone() }, u, a.issuer, redirect)?
+        return reply(200, "{}")
+    }
+    if path != "user" { fail unsupported_auth("this Auth endpoint") }
+    let who = me(a, req)?
+    if method is .Get { return reply(200, read_user(a.pool, [prepare(who.uid, "", a.set)])?.json.clone()) }
+    if !(method is .Put) { fail wrong_method() }
+    reply(200, change_user(a, who, c, redirect)?)
+}
+
+/// Creates an account, confirmed at once or by mail.
+priv fn sign_up(a: Auth, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
+    if c.email.is_empty() { fail unsupported_auth("anonymous sign-ins") }
+    let password = c.password ?? ""
+    check_email(c.email)?
+    check_password(password, a.set)?
+    let known = look(a.pool, c.email, "", a.set)?
+    if known is .Some(u) && u.confirmed { fail user_exists() }
+    if !a.set.autoconfirm || known.is_some() { return ask_confirmation(a, c, known, password, redirect)?.json }
+    let stmts: Vec<Stmt> = [prepare("", password, a.set), create(c.email, c.data, "{}", true, false, true)]
+    stmts.append_move(move open("password"))
+    session(a.pool, stmts, a.issuer, auth_error(500, "unexpected_failure", "Database error saving new user"))?
+}
+
+/// Creates the account if needed, and mails the link that confirms its address.
+priv fn ask_confirmation(a: Auth, c: Fields, known: Option<Account>, password: str, redirect: str) -> User needs { Wire } fails { Refusal, pg.Error } {
+    let stmts: Vec<Stmt> = if known is .Some(u) {
+        if u.wait_confirm { fail too_soon() }
+        [prepare(u.id, "", a.set), quiet("confirmation_sent_at", a.set)]
+    } else { [prepare("", password, a.set), create(c.email, c.data, "{}", false, false, true)] }
+    stmts.push(issue(.Confirmation, c.email, !c.challenge.is_empty()))
+    stmts.append_move(move remember(c, "email/signup"))
+    let u = read_user(a.pool, stmts)?
+    notify(a.set, a.set.confirmation, u.email, Notice { kind: "signup", hash: u.confirm_hash.clone(), code: u.code.clone() }, u, a.issuer, redirect)?
+    u
+}
+
+/// Mails a link or a code, whose kind depends on `path`.
+priv fn send_link(a: Auth, c: Fields, path: str, redirect: str) needs { Wire } fails { Refusal, pg.Error } {
+    if path == "resend" && c.kind != "signup" { fail unsupported_auth("resending this kind of mail") }
+    check_email(c.email)?
+    let known = look(a.pool, c.email, "", a.set)?
+    let is_recovery = path == "recover"
+    let can_sign_in = if known is .Some(u) { u.confirmed || is_recovery } else { false }
+    if path == "resend" || is_recovery {
+        // An unknown address gets the same answer, so that nobody can test which accounts exist.
+        if known.is_none() || (path == "resend" && can_sign_in) { return }
+    } else if known.is_none() && !c.create { fail auth_error(422, "otp_disabled", "Signups not allowed for otp") }
+    if !can_sign_in { let _ = ask_confirmation(a, c, known, "", redirect)?; return }
+
+    let .Some(u) = known else { return }
+    if u.wait_recover { fail too_soon() }
+    let (kind, mail) = if is_recovery { ("recovery", a.set.recovery.clone()) } else { ("magiclink", a.set.magic_link.clone()) }
+    let stmts: Vec<Stmt> = [prepare(u.id, "", a.set), quiet("recovery_sent_at", a.set), issue(.Recovery, c.email, !c.challenge.is_empty())]
+    stmts.append_move(move remember(c, kind))
+    let done = read_user(a.pool, stmts)?
+    notify(a.set, mail, done.email, Notice { kind, hash: done.recover_hash.clone(), code: done.code.clone() }, done, a.issuer, redirect)?
+}
+
+/// Opens or renews a session.
+priv fn sign_in(a: Auth, c: Fields, grant: str) -> str needs { Wire } fails { Refusal, pg.Error } {
+    match grant {
+        "password" => {
+            // An unknown address costs as much time as a wrong password.
+            let rows = run(a.pool, [
+                stmt("select set_config('vivier.hash', extensions.crypt($1::text, coalesce(
+                        (select nullif(encrypted_password, '') from auth.users where email = lower($2::text) and not is_sso_user),
+                        extensions.gen_salt('bf', 10))), true)", [(c.password ?? "").clone(), c.email.clone()]),
+                stmt("select id::text, (email_confirmed_at is not null)::text, coalesce(banned_until > now(), false)::text from auth.users
+                       where email = lower($1::text) and not is_sso_user and deleted_at is null
+                         and encrypted_password <> '' and encrypted_password = current_setting('vivier.hash')", [c.email.clone()]),
+            ])?
+            if rows.is_empty() { fail bad_login() }
+            if rows[0][2] == "true" { fail banned(400) }
+            if rows[0][1] != "true" { fail auth_error(400, "email_not_confirmed", "Email not confirmed") }
+            let stmts: Vec<Stmt> = [prepare(rows[0][0], "", a.set)]
+            stmts.append_move(move open("password"))
+            let done = session(a.pool, stmts, a.issuer, bad_login())?
+            "${done[0..done.len() - 1]},\"weak_password\":null}"
+        }
+        "refresh_token" => {
+            if c.refresh.len() != 12 { fail auth_error(400, "validation_failed", "Refresh token is not valid") }
+            let stmts: Vec<Stmt> = [prepare("", "", a.set)]
+            stmts.append_move(move refresh(c.refresh))
+            session(a.pool, stmts, a.issuer, auth_error(400, "refresh_token_not_found", "Invalid Refresh Token: Refresh Token Not Found"))?
+        }
+        "pkce" => {
+            let rows = run(a.pool, [stmt("
+                select user_id::text, authentication_method,
+                       (code_challenge = case when code_challenge_method = 'plain' then $2::text
+                          else translate(encode(sha256(convert_to($2::text, 'UTF8')), 'base64'), '+/=', '-_') end)::text
+                  from auth.flow_state where auth_code = $1 and auth_code_issued_at > now() - interval '5 minutes'", [c.pkce_code.clone(), c.verifier.clone()])])?
+            if rows.is_empty() { fail no_flow() }
+            if rows[0][2] != "true" { fail auth_error(400, "bad_code_verifier", "code challenge does not match previously saved code verifier") }
+            let stmts: Vec<Stmt> = [prepare(rows[0][0], "", a.set), must("delete from auth.flow_state where auth_code = $1 returning 1", [c.pkce_code.clone()])]
+            stmts.append_move(move open(rows[0][1]))
+            session(a.pool, stmts, a.issuer, no_flow())?
+        }
+        _ => fail auth_error(400, "validation_failed", "unsupported_grant_type")
+    }
+}
+
+/// Exchanges a one-time token for a session. `None` means that the other address must confirm too.
+priv fn redeem(a: Auth, kind: str, hash: str, email: str, code: str) -> Option<str> needs { Wire } fails { Refusal, pg.Error } {
+    if token_types(kind).is_empty() { fail auth_error(400, "validation_failed", "Verify requires a verification type") }
+    let bad = auth_error(403, "otp_expired", if hash.is_empty() { "Token has expired or is invalid" } else { "Email link is invalid or has expired" })
+    let .Some(found) = find_token(a.pool, kind, hash, email, code, a.set)? else { fail bad }
+    if half_change(a.pool, found, a.set)? { return .None }
+    let stmts = consume(found, a.set)
+    stmts.append_move(move open("otp"))
+    .Some(session(a.pool, stmts, a.issuer, bad)?)
+}
+
+/// Uses a one-time token on behalf of an application that remembered a PKCE challenge. The answer is the
+/// code it exchanges for a session; `None` means that the other address must confirm too.
+priv fn redeem_pkce(a: Auth, kind: str, hash: str) -> Option<str> needs { Wire } fails { Refusal, pg.Error } {
+    let .Some(found) = find_token(a.pool, kind, hash, "", "", a.set)? else { fail no_flow() }
+    if half_change(a.pool, found, a.set)? { return .None }
+    let stmts = consume(found, a.set)
+    stmts.push(stmt("update auth.flow_state set auth_code_issued_at = now(), updated_at = now()
+                      where id = (select id from auth.flow_state where user_id = $UID and auth_code_issued_at is null
+                                   order by created_at desc limit 1) returning auth_code", []))
+    let rows = run(a.pool, stmts) catch { e => if lost(e) { [] } else { fail e } }
+    if rows.is_empty() { fail no_flow() }
+    .Some(rows[0][0].clone())
+}
+
+/// Answers a browser that opens a link from a mail: it always goes on to the application, with a session, a
+/// PKCE code or the reason for having neither.
+priv fn open_link(a: Auth, query: str) -> http.Response needs { Wire } fails { pg.Error } {
+    let token = param(query, "token")
+    let hash = if token.is_empty() { param(query, "token_hash") } else { token }
+    let kind = param(query, "type")
+    let to = allowed(param(query, "redirect_to"), a.set)
+    let join = if to.contains("?") { "&" } else { "?" }
+    let is_pkce = hash.starts_with("pkce_")
+    let target = try {
+        let done = if is_pkce { redeem_pkce(a, kind, hash)? } else { redeem(a, kind, hash, "", "")? }
+        if done is .Some(answer) {
+            if is_pkce { "$to${join}code=$answer" } else {
+                let c = std.json.Cursor.new(std.bytes.of_str(answer))
+                "$to#access_token=${c.str_or("access_token", "")?}&expires_at=${c.i64_or("expires_at", 0)?}&expires_in=3600&refresh_token=${c.str_or("refresh_token", "")?}&token_type=bearer&type=$kind"
+            }
+        } else { "$to#message=Confirmation+link+accepted.+Please+proceed+to+confirm+link+sent+to+the+other+email&sb=" }
+    } catch {
+        pg.Error.Server(e) => fail pg.Error.Server(e)
+        _ => {
+            let trouble = "error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired"
+            if is_pkce { "$to$join$trouble#$trouble&sb=" } else { "$to#$trouble&sb=" }
+        }
+    }
+    http.Response.empty(303).with_header("Location", target)
+}
+
+/// The caller's own session: account, session, level, address, and whether a factor is verified.
+priv struct Me { uid: str, sid: str, email: str, is_aal2: bool, has_factor: bool }
+
+/// Whether changing how the caller signs in needs a second factor that this session has not shown.
+priv fn lacks_factor(m: Me) -> bool { m.has_factor && !m.is_aal2 }
+
+priv fn me(a: Auth, req: http.Request) -> Me needs { Wire } fails { Refusal, pg.Error } {
+    let key = req.header("apikey") ?? ""
+    let token = req.bearer() ?? if key.starts_with("sb_") { key } else { "" }
+    if token.is_empty() { fail auth_error(401, "no_authorization", "This endpoint requires a valid Bearer token") }
+    let .Some(who) = identify(token, a.now) else { fail bad_jwt("invalid JWT: unable to parse or verify signature") }
+    if !who.claims.contains("\"session_id\"") { fail bad_jwt("invalid claim: missing sub claim") }
+    let rows = run(a.pool, [stmt("
+        select u.id::text, s.id::text, u.email, (s.aal = 'aal2')::text,
+               exists (select 1 from auth.mfa_factors f where f.user_id = u.id and f.status = 'verified')::text
+          from auth.sessions s join auth.users u on u.id = s.user_id
+         where s.id = ($1::jsonb->>'session_id')::uuid and u.id = ($1::jsonb->>'sub')::uuid", [who.claims.clone()])])?
+    if rows.is_empty() { fail auth_error(403, "session_not_found", "Session from session_id claim in JWT does not exist") }
+    let r = rows[0]
+    Me { uid: r[0].clone(), sid: r[1].clone(), email: r[2].clone(), is_aal2: r[3] == "true", has_factor: r[4] == "true" }
+}
+
+priv fn sign_out(a: Auth, who: Me, scope: str) needs { Wire } fails { pg.Error } {
+    let which = match scope { "local" => "id = $2::uuid", "others" => "id <> $2::uuid", _ => "$2::text <> ''" }
+    let _ = run(a.pool, [prepare("", "", a.set), stmt("delete from auth.sessions where user_id = $1::uuid and $which", [who.uid.clone(), who.sid.clone()])])?
+}
+
+/// Changes the caller's own password, metadata or address.
+priv fn change_user(a: Auth, who: Me, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
+    let changes_email = !c.email.is_empty() && std.text.ascii_lower_str(c.email) != who.email
+    if (changes_email || c.password.is_some()) && lacks_factor(who) { fail auth_error(401, "insufficient_aal", "AAL2 session is required to update email or password when MFA is enabled.") }
+    if c.password is .Some(p) {
+        check_password(p, a.set)?
+        let same = run(a.pool, [stmt("select 1 from auth.users where id = $1::uuid and encrypted_password <> ''
+                                         and encrypted_password = extensions.crypt($2::text, encrypted_password)", [who.uid.clone(), p.clone()])])?
+        if !same.is_empty() { fail auth_error(422, "same_password", "New password should be different from the old password.") }
+    }
+    let stmts: Vec<Stmt> = [prepare(who.uid, c.password ?? "", a.set), update(c.data, "{}")]
+    if changes_email {
+        check_email(c.email)?
+        if look(a.pool, c.email, "", a.set)?.is_some() { fail email_exists() }
+        stmts.push(stmt("update auth.users set email_change = lower($1::text), email_change_confirm_status = 0 where id = $UID", [c.email.clone()]))
+        if a.set.autoconfirm { stmts.push(finish_change()) } else {
+            let pkce = !c.challenge.is_empty()
+            stmts.push(issue(.ChangeNew, c.email, pkce))
+            if a.set.secure_email_change { stmts.push(issue(.ChangeOld, who.email, pkce)) }
+            stmts.append_move(move remember(c, "email_change"))
+        }
+    }
+    let u = read_user(a.pool, stmts)?
+    if changes_email && !a.set.autoconfirm {
+        notify(a.set, a.set.email_change, u.new_email, Notice { kind: "email_change", hash: u.change_hash.clone(), code: u.code.clone() }, u, a.issuer, redirect)?
+        if a.set.secure_email_change { notify(a.set, a.set.email_change, u.email, Notice { kind: "email_change", hash: u.change_old_hash.clone(), code: u.code_old.clone() }, u, a.issuer, redirect)? }
+    }
+    u.json
+}

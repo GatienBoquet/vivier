@@ -1,0 +1,106 @@
+/// Second factors: enrol an authenticator app, challenge it, verify its code, remove it.
+namespace vivier.api
+
+priv fn no_factor() -> Refusal { auth_error(404, "mfa_factor_not_found", "Factor not found") }
+
+/// The six-digit code of a secret for one thirty-second step (RFC 6238).
+pub fn totp(secret: str, step: i64) -> str fails { std.Malformed } {
+    let key = std.enc.base32_decode_vec(std.bytes.of_str(secret), .StandardNoPad)?
+    let counter = std.bytes.Bytes.new()
+    counter.push_u64_be(step.to_u64())
+    let mac = std.crypto.hmac_sha1(key, counter.view_of())
+    let at = (mac[19] & 15).to_u64()
+    let n = ((mac[at].to_u64() & 127) << 24) | (mac[at + 1].to_u64() << 16) | (mac[at + 2].to_u64() << 8) | mac[at + 3].to_u64()
+    let digits = "${n % 1_000_000}"
+    while digits.len() < 6 { digits = "0$digits" }
+    digits
+}
+
+/// Removes a factor. Sessions that it raised fall back to one factor.
+priv fn remove_factor(a: Auth, uid: str, id: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    if !is_uuid(id) { fail no_factor() }
+    let gone = run(a.pool, [prepare(uid, "", a.set), stmt("
+        with s as (update auth.sessions set aal = 'aal1', factor_id = null where user_id = $UID and factor_id = $1::uuid returning id),
+             c as (delete from auth.mfa_amr_claims where authentication_method = 'totp' and session_id in (select id from s))
+        delete from auth.mfa_factors where id = $1::uuid and user_id = $UID returning 1", [id.clone()])])?
+    if gone.is_empty() { fail no_factor() }
+    reply(200, "{\"id\":\"$id\"}")
+}
+
+/// Answers a request about the caller's own factors.
+priv fn factors(a: Auth, req: http.Request, path: str, c: Fields) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let who = me(a, req)?
+    let method = req.method()
+    if path == "factors" && method is .Post { return enrol(a, who, c)? }
+    let parts = path.split("/")
+    if parts.len() < 2 || !is_uuid(parts[1]) { fail no_factor() }
+    let id = parts[1].clone()
+    let found = run(a.pool, [stmt("select secret, (status = 'verified')::text from auth.mfa_factors
+                                    where id = $1::uuid and user_id = $2::uuid and factor_type = 'totp'", [id.clone(), who.uid.clone()])])?
+    if found.is_empty() { fail no_factor() }
+    let is_verified = found[0][1] == "true"
+    let action = if parts.len() == 3 { parts[2].clone() } else { "" }
+    if parts.len() == 2 && method is .Delete {
+        if is_verified && !who.is_aal2 { fail auth_error(422, "insufficient_aal", "AAL2 required to unenroll verified factor") }
+        return remove_factor(a, who.uid, id)?
+    }
+    if action == "challenge" && method is .Post {
+        let rows = run(a.pool, [prepare(who.uid, "", a.set), stmt("
+            with f as (update auth.mfa_factors set last_challenged_at = clock_timestamp() where id = $1::uuid)
+            insert into auth.mfa_challenges(id, factor_id, created_at, ip_address) values (gen_random_uuid(), $1::uuid, now(), '127.0.0.1')
+            returning id::text, (extract(epoch from now())::bigint + 300)::text", [id.clone()])])?
+        return reply(200, "{\"id\":\"${rows[0][0]}\",\"type\":\"totp\",\"expires_at\":${rows[0][1]}}")
+    }
+    if action == "verify" && method is .Post { return reply(200, verify(a, who, id, found[0][0], is_verified, c)?) }
+    fail unsupported_auth("this Auth endpoint")
+}
+
+priv fn enrol(a: Auth, who: Me, c: Fields) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    if c.factor_type != "totp" { fail unsupported_auth("this kind of factor") }
+    if lacks_factor(who) { fail auth_error(403, "insufficient_aal", "AAL2 required to enroll a new factor") }
+    let random = std.sys.Random.bytes(20) catch { _ => fail auth_error(500, "unexpected_failure", "No random numbers") }
+    let secret = std.enc.base32_str(random, .StandardNoPad)
+    let rows = run(a.pool, [prepare(who.uid, "", a.set), stmt("
+        insert into auth.mfa_factors(id, user_id, friendly_name, factor_type, status, created_at, updated_at, secret)
+        values (gen_random_uuid(), $UID, $1, 'totp', 'unverified', now(), now(), $2) returning id::text", [c.factor_name.clone(), secret.clone()])]) catch {
+        pg.Error.Server(e) if e.is_unique() => fail auth_error(422, "mfa_factor_name_conflict", "A factor with the friendly name \"${c.factor_name}\" for this user already exists")
+        e => fail e
+    }
+    let maker = if !c.factor_issuer.is_empty() { c.factor_issuer.clone() } else { std.url.parse(a.set.site_url)?.host catch { std.Malformed { .. } => "localhost" } }
+    let uri = "otpauth://totp/$maker:${who.email}?algorithm=SHA1&digits=6&issuer=$maker&period=30&secret=$secret"
+    reply(200, "{\"id\":\"${rows[0][0]}\",\"type\":\"totp\",\"friendly_name\":${json_str(c.factor_name)},\"totp\":{\"qr_code\":${json_str(vivier.qr.svg(uri))},\"secret\":\"$secret\",\"uri\":${json_str(uri)}}}")
+}
+
+/// Checks a code, and raises the session to two factors.
+priv fn verify(a: Auth, who: Me, id: str, secret: str, was_verified: bool, c: Fields) -> str needs { Wire } fails { Refusal, pg.Error } {
+    let gone = auth_error(422, "mfa_ip_address_mismatch", "Challenge and verify IP addresses mismatch.")
+    if !is_uuid(c.challenge_id) { fail gone }
+    // A challenge takes ten codes at most: `otp_code`, unused for authenticator apps, counts them. A code is
+    // counted before it is checked, so that parallel guesses do not get extra tries.
+    let tries = run(a.pool, [stmt("
+        update auth.mfa_challenges set otp_code = (coalesce(otp_code, '0')::int + 1)::text
+         where id = $1::uuid and factor_id = $2::uuid and verified_at is null and created_at > now() - interval '5 minutes'
+        returning (otp_code::int > 10)::text", [c.challenge_id.clone(), id.clone()])])?
+    if tries.is_empty() { fail gone }
+    if tries[0][0] == "true" { fail auth_error(429, "over_request_rate_limit", "Too many wrong codes, ask for a new challenge") }
+    // Clocks may be one step apart.
+    let step = a.now / 30
+    if ![step - 1, step, step + 1].any({ s => (totp(secret, s) catch { std.Malformed { .. } => "" }) == c.code }) || c.code.is_empty() {
+        fail auth_error(422, "mfa_verification_failed", "Invalid TOTP code entered")
+    }
+    let stmts: Vec<Stmt> = [
+        prepare(who.uid, "", a.set),
+        must("update auth.mfa_challenges set verified_at = now() where id = $1::uuid and verified_at is null returning 1", [c.challenge_id.clone()]),
+        stmt("update auth.mfa_factors set status = 'verified', updated_at = now() where id = $1::uuid", [id.clone()]),
+        stmt("delete from auth.mfa_factors where user_id = $UID and status = 'unverified'", []),
+        // Other sessions opened with one factor end when the account becomes protected.
+        stmt("delete from auth.sessions where user_id = $UID and aal = 'aal1' and id <> $1::uuid and not $2::bool", [who.sid.clone(), "$was_verified"]),
+        stmt("insert into auth.mfa_amr_claims(id, session_id, created_at, updated_at, authentication_method)
+              values (gen_random_uuid(), $1::uuid, now(), now(), 'totp')
+              on conflict (session_id, authentication_method) do update set updated_at = now()", [who.sid.clone()]),
+        stmt("update auth.sessions set aal = 'aal2', factor_id = $2::uuid, updated_at = now() where id = $1::uuid
+              returning set_config('vivier.sid', id::text, true)", [who.sid.clone(), id.clone()]),
+    ]
+    stmts.append_move(move new_refresh_token())
+    session(a.pool, stmts, a.issuer, gone)?
+}

@@ -1,0 +1,21 @@
+/// Vivier: ready-to-use local Supabase projects, one per coding agent.
+Package {
+    name: "vivier"
+    version: "0.1.0"
+    entry: "vivier.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "cache", source: .Blood, caps: [.Clock] },
+        Dep { name: "crypto", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "jwt", source: .Blood },
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+    ]
+}

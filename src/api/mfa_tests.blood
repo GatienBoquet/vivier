@@ -1,0 +1,7 @@
+namespace vivier.api
+
+test "a code follows RFC 6238" {
+    // The RFC's test secret, "12345678901234567890", and its first two dates; it prints eight digits.
+    assert totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59 / 30)? == "287082"
+    assert totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 1111111109 / 30)? == "081804"
+}

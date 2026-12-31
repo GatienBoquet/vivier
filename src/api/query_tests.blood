@@ -1,0 +1,45 @@
+namespace vivier.api
+
+test "column lists are quoted" {
+    assert columns("\"t\"", "a,b:c,d::text", [])? == "\"t\".\"a\" as \"a\", \"t\".\"c\" as \"b\", (\"t\".\"d\")::\"text\" as \"d\""
+}
+
+test "a hostile value is bound, never spliced" {
+    let s = read_sql("t", parse_query("title=eq.x%27%3Bdrop%20table%20t%3B--")?, false)?
+    assert !s.text.contains("drop")
+    assert s.params[0] == pg.Param.text("x';drop table t;--")
+}
+
+test "a hostile column name stays one identifier" {
+    let s = stmt("", [])
+    add_filter(mut s, "\"t\"", "a\" or true--", "eq.1")?
+    assert s.text == "\"t\".\"a\"\" or true--\" = $$1"
+}
+
+test "commas inside quotes and parentheses do not split" {
+    assert split_top("a,\"b,c\",d(e,f)") == ["a", "\"b,c\"", "d(e,f)"]
+}
+
+test "inserted rows must share their columns" {
+    assert body_columns("[{\"b\":1,\"a\":2},{\"a\":3,\"b\":4}]")? == ["a", "b"]
+    let uneven: Option<Vec<str>> = try body_columns("[{\"a\":1},{\"b\":2}]")
+    assert uneven.is_none()
+}
+
+test "a logic tree keeps its grouping and binds its values" {
+    let s = stmt("", [])
+    add_logic(mut s, "\"t\"", "or(a.is.null,and(b.gt.\"1,2\",not.or(c.eq.3,d.eq.4)))")?
+    assert s.text == "(\"t\".\"a\" is null or (\"t\".\"b\" > $$1 and not (\"t\".\"c\" = $$2 or \"t\".\"d\" = $$3)))"
+    assert s.params[0] == pg.Param.text("1,2")
+}
+
+test "a filter written in place keeps its value quoted" {
+    let s = stmt("", [])
+    add_filter(mut s, "\"t\"", "a", "eq.x' or $1--")?
+    assert inline(s)? == "\"t\".\"a\" = 'x'' or $1--'"
+}
+
+test "a write without a filter has no condition, so that safeupdate refuses it" {
+    let s = write_sql(.Delete, "t", Query {}, "", Shape { rows: false, one: false, conflict: .Fail })?
+    assert !s.text.contains("where")
+}

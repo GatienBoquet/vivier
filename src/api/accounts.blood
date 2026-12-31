@@ -1,0 +1,295 @@
+/// Accounts, sessions and one-time tokens: the SQL that the Auth routes are made of.
+///
+/// Each request is one transaction. `vivier.uid`, `.sid`, `.hash`, `.otp` and `.otp2` carry the account,
+/// the session, a password's hash and two one-time codes from one statement to the next.
+namespace vivier.api
+
+/// The account of this transaction.
+priv const UID: str = "nullif(current_setting('vivier.uid', true), '')::uuid"
+
+/// Starts a transaction about `uid`, hashing a new password unless it is empty. The Auth role may not call
+/// pgcrypto, so an administrator prepares everything and then becomes that role, whose triggers then run as
+/// in the real service.
+priv fn prepare(uid: str, password: str, set: Settings) -> Stmt {
+    let code = "lpad((('x' || encode(extensions.gen_random_bytes(6), 'hex'))::bit(48)::bigint % power(10, $3::int)::bigint)::text, $3::int, '0')"
+    stmt("select set_config('vivier.hash', case when $1::text = '' then '' else extensions.crypt($1::text, extensions.gen_salt('bf', 10)) end, true),
+                 set_config('vivier.uid', $2::text, true),
+                 set_config('vivier.otp', $code, true), set_config('vivier.otp2', $code, true),
+                 set_config('role', 'supabase_auth_admin', true)", [password.clone(), uid.clone(), "${set.otp_length}"])
+}
+
+/// The second factors of an account `u`, or NULL.
+priv const FACTORS: str = "(
+  select jsonb_agg(jsonb_build_object('id', f.id, 'created_at', f.created_at, 'updated_at', f.updated_at,
+           'friendly_name', f.friendly_name, 'factor_type', f.factor_type, 'status', f.status,
+           'last_challenged_at', f.last_challenged_at, 'phone', coalesce(f.phone, '')) order by f.created_at)
+    from auth.mfa_factors f where f.user_id = u.id)"
+
+/// An account `u` as the API shows it. Some fields are left out when empty, and others are not.
+priv const USER_JSON: str = "(jsonb_strip_nulls(jsonb_build_object(
+    'email_confirmed_at', u.email_confirmed_at, 'confirmed_at', u.confirmed_at, 'invited_at', u.invited_at,
+    'confirmation_sent_at', u.confirmation_sent_at, 'recovery_sent_at', u.recovery_sent_at,
+    'new_email', nullif(u.email_change, ''), 'email_change_sent_at', u.email_change_sent_at,
+    'last_sign_in_at', u.last_sign_in_at, 'banned_until', u.banned_until))
+  || jsonb_build_object('id', u.id, 'aud', u.aud, 'role', u.role, 'email', u.email, 'phone', coalesce(u.phone, ''),
+    'app_metadata', u.raw_app_meta_data, 'user_metadata', u.raw_user_meta_data,
+    'identities', (select coalesce(jsonb_agg(jsonb_build_object('identity_id', i.id, 'id', i.provider_id,
+        'user_id', i.user_id, 'identity_data', i.identity_data, 'provider', i.provider,
+        'last_sign_in_at', i.last_sign_in_at, 'created_at', i.created_at, 'updated_at', i.updated_at,
+        'email', i.email)), '[]') from auth.identities i where i.user_id = u.id),
+    'created_at', u.created_at, 'updated_at', u.updated_at, 'is_anonymous', u.is_anonymous)
+  || coalesce((select jsonb_build_object('factors', x) from (select $FACTORS x) y where x is not null), '{}'))"
+
+/// Creates an account whose password was given to [[prepare]]. With `copy`, the metadata also describes the
+/// identity, as after a sign-up.
+priv fn create(email: str, data: str, app: str, confirmed: bool, invited: bool, copy: bool) -> Stmt {
+    stmt("with d as (
+            select id, jsonb_build_object('sub', id, 'email', lower($1::text), 'phone_verified', false) who
+              from (select gen_random_uuid() id) n
+          ), u as (
+            insert into auth.users(instance_id, id, aud, role, email, encrypted_password, email_confirmed_at, invited_at,
+                raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+                confirmation_token, recovery_token, email_change_token_new, email_change)
+            select '00000000-0000-0000-0000-000000000000', id, 'authenticated', 'authenticated', lower($1::text),
+                   current_setting('vivier.hash'), case when $4::bool then now() end, case when $5::bool then now() end,
+                   '{\"provider\":\"email\",\"providers\":[\"email\"]}'::jsonb || $3::jsonb,
+                   $2::jsonb || case when $6::bool then who || jsonb_build_object('email_verified', $4::bool)
+                                     when $4::bool then '{\"email_verified\":true}' else '{}' end,
+                   now(), now(), '', '', '', ''
+              from d returning id
+          ), i as (
+            insert into auth.identities(provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+            select id::text, id, case when $6::bool then $2::jsonb else '{}' end || who || '{\"email_verified\":false}',
+                   'email', now(), now(), now()
+              from d
+          )
+          select set_config('vivier.uid', id::text, true) from u", [email.clone(), data.clone(), app.clone(), "$confirmed", "$invited", "$copy"])
+}
+
+/// Marks the address of the account as confirmed.
+priv fn confirm() -> Stmt {
+    stmt("with u as (
+            update auth.users set email_confirmed_at = now(), confirmation_token = '', updated_at = now(),
+                   raw_user_meta_data = coalesce(raw_user_meta_data, '{}') || '{\"email_verified\":true}'
+             where id = $UID and email_confirmed_at is null returning id
+          )
+          update auth.identities set identity_data = identity_data || '{\"email_verified\":true}', updated_at = now()
+           where provider = 'email' and user_id in (select id from u)", [])
+}
+
+/// Replaces the password, unless [[prepare]] got none, and adds to the metadata.
+priv fn update(data: str, app: str) -> Stmt {
+    stmt("update auth.users set encrypted_password = coalesce(nullif(current_setting('vivier.hash'), ''), encrypted_password),
+                 raw_user_meta_data = jsonb_strip_nulls(coalesce(raw_user_meta_data, '{}') || $1::jsonb),
+                 raw_app_meta_data = jsonb_strip_nulls(coalesce(raw_app_meta_data, '{}') || $2::jsonb), updated_at = now()
+           where id = $UID", [data.clone(), app.clone()])
+}
+
+/// Replaces the address by the one waiting in `email_change`.
+priv fn finish_change() -> Stmt {
+    stmt("with u as (
+            update auth.users set email = email_change, email_change = '', email_change_token_new = '',
+                   email_change_token_current = '', email_change_confirm_status = 0,
+                   email_confirmed_at = coalesce(email_confirmed_at, now()), updated_at = now()
+             where id = $UID and email_change <> '' returning id, email
+          ), t as (
+            delete from auth.one_time_tokens where user_id in (select id from u)
+               and token_type in ('email_change_token_new', 'email_change_token_current')
+          )
+          update auth.identities i set updated_at = now(),
+                 identity_data = identity_data || jsonb_build_object('email', u.email, 'email_verified', true)
+            from u where i.user_id = u.id and i.provider = 'email'", [])
+}
+
+/// What a request needs to know about an account before it acts.
+priv struct Account { id: str, confirmed: bool, wait_confirm: bool, wait_recover: bool }
+
+/// Finds an account by address, or by id when the address is empty.
+priv fn look(pool: sql.pg.Pool, email: str, id: str, set: Settings) -> Option<Account> needs { Wire } fails { pg.Error } {
+    let rows = run(pool, [stmt("
+        select id::text, (email_confirmed_at is not null)::text,
+               coalesce(confirmation_sent_at > now() - $3::int * interval '1 ms', false)::text,
+               coalesce(recovery_sent_at > now() - $3::int * interval '1 ms', false)::text
+          from auth.users
+         where deleted_at is null and not is_sso_user
+           and case when $2::text = '' then email = lower($1::text) else id = nullif($2::text, '')::uuid end",
+        [email.clone(), id.clone(), "${set.mail_wait_ms}"])])?
+    if rows.is_empty() { return .None }
+    let r = rows[0]
+    .Some(Account { id: r[0].clone(), confirmed: r[1] == "true", wait_confirm: r[2] == "true", wait_recover: r[3] == "true" })
+}
+
+/// An account after the statements before it: its JSON, the two codes, its tokens and its addresses.
+priv struct User {
+    json: str, code: str, code_old: str,
+    confirm_hash: str, recover_hash: str, change_hash: str, change_old_hash: str,
+    email: str, new_email: str,
+}
+
+/// Runs statements, then reads the account they were about. Another request may have removed it meanwhile.
+priv fn read_user(pool: sql.pg.Pool, move stmts: Vec<Stmt>) -> User needs { Wire } fails { Refusal, pg.Error } {
+    stmts.push(stmt("select $USER_JSON::text, current_setting('vivier.otp'), current_setting('vivier.otp2'), confirmation_token,
+                            recovery_token, email_change_token_new, email_change_token_current, email, email_change
+                       from auth.users u where id = $UID", []))
+    let rows = run(pool, move stmts)?
+    if rows.is_empty() { fail no_user() }
+    let r = rows[0]
+    User {
+        json: r[0].clone(), code: r[1].clone(), code_old: r[2].clone(),
+        confirm_hash: r[3].clone(), recover_hash: r[4].clone(), change_hash: r[5].clone(), change_old_hash: r[6].clone(),
+        email: r[7].clone(), new_email: r[8].clone(),
+    }
+}
+
+/// Opens a session for the account, unless it is gone. `how` is how it signed in.
+priv fn open(how: str) -> Vec<Stmt> {
+    let stmts: Vec<Stmt> = [stmt("with s as (
+            insert into auth.sessions(id, user_id, created_at, updated_at, aal)
+            select gen_random_uuid(), id, now(), now(), 'aal1' from auth.users where id = $UID returning id, user_id
+          ), m as (
+            insert into auth.mfa_amr_claims(id, session_id, created_at, updated_at, authentication_method)
+            select gen_random_uuid(), id, now(), now(), $1 from s
+          ), l as (update auth.users set last_sign_in_at = now(), updated_at = now() where id = $UID)
+          select set_config('vivier.sid', id::text, true) from s", [how.clone()])]
+    stmts.append_move(move new_refresh_token())
+    stmts
+}
+
+/// Gives the session of this transaction a new refresh token, which replaces the one before.
+priv fn new_refresh_token() -> Vec<Stmt> {
+    let sid = "nullif(current_setting('vivier.sid', true), '')::uuid"
+    [
+        stmt("update auth.refresh_tokens set revoked = true, updated_at = now() where session_id = $sid and not revoked", []),
+        stmt("insert into auth.refresh_tokens(instance_id, token, user_id, revoked, created_at, updated_at, session_id, parent)
+              select '00000000-0000-0000-0000-000000000000', substr(replace(gen_random_uuid()::text, '-', ''), 1, 12),
+                     user_id::text, false, now(), now(), id,
+                     (select token from auth.refresh_tokens where session_id = $sid order by id desc limit 1)
+                from auth.sessions where id = $sid", []),
+    ]
+}
+
+/// Exchanges a refresh token. One used again within ten seconds gets the current one, so that parallel
+/// refreshes all succeed.
+priv fn refresh(token: str) -> Vec<Stmt> {
+    [
+        // Parallel refreshes take turns, so that each one sees what the one before it did.
+        stmt("select 1 from auth.refresh_tokens where token = $1 for update", [token.clone()]),
+        stmt("with again as (
+                select session_id from auth.refresh_tokens
+                 where token = $1 and revoked and updated_at > now() - interval '10 seconds'
+              ), old as (
+                update auth.refresh_tokens set revoked = true, updated_at = now() where token = $1 and not revoked returning *
+              ), r as (
+                insert into auth.refresh_tokens(instance_id, token, user_id, revoked, created_at, updated_at, parent, session_id)
+                select instance_id, substr(replace(gen_random_uuid()::text, '-', ''), 1, 12), user_id, false, now(), now(), token, session_id
+                  from old
+              ), s as (
+                update auth.sessions set refreshed_at = now() at time zone 'utc', updated_at = now()
+                 where id in (select session_id from old)
+              )
+              select set_config('vivier.sid', session_id::text, true)
+                from (select session_id from old union all select session_id from again) x limit 1", [token.clone()]),
+    ]
+}
+
+/// Runs statements that open or renew a session, and answers with a signed token. Without a session, or
+/// when a [[must]] fails, the answer is `missing`.
+priv fn session(pool: sql.pg.Pool, move stmts: Vec<Stmt>, issuer: str, missing: Refusal) -> str needs { Wire } fails { Refusal, pg.Error } {
+    stmts.push(stmt("
+        select jsonb_build_object('iss', $1::text, 'sub', u.id, 'aud', u.aud, 'exp', e.t + 3600, 'iat', e.t, 'email', u.email,
+                 'phone', coalesce(u.phone, ''), 'app_metadata', u.raw_app_meta_data, 'user_metadata', u.raw_user_meta_data,
+                 'role', u.role, 'aal', s.aal, 'session_id', s.id, 'is_anonymous', u.is_anonymous,
+                 'amr', (select jsonb_agg(jsonb_build_object('method', a.authentication_method,
+                           'timestamp', extract(epoch from a.updated_at)::bigint) order by a.created_at)
+                           from auth.mfa_amr_claims a where a.session_id = s.id))::text,
+               jsonb_build_object('token_type', 'bearer', 'expires_in', 3600, 'expires_at', e.t + 3600,
+                 'refresh_token', (select token from auth.refresh_tokens where session_id = s.id and not revoked order by id desc limit 1),
+                 'user', $USER_JSON)::text
+          from auth.sessions s join auth.users u on u.id = s.user_id, (select extract(epoch from now())::bigint t) e
+         where s.id = nullif(current_setting('vivier.sid', true), '')::uuid and coalesce(u.banned_until < now(), true)", [issuer.clone()]))
+    let rows = run(pool, move stmts) catch { e => if lost(e) { [] } else { fail e } }
+    if rows.is_empty() { fail Refusal { status: missing.status, body: missing.body.clone() } }
+    let token: Option<str> = try {
+        let key = jwt.SigningKey.hs256(std.bytes.of_str(JWT_SECRET))?
+        jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "JWT"), std.bytes.of_str(rows[0][0]), key)?
+    }
+    let .Some(signed) = token else { fail auth_error(500, "unexpected_failure", "Could not sign the token") }
+    "{\"access_token\":\"$signed\",${rows[0][1][1..rows[0][1].len()]}"
+}
+
+/// The one-time tokens. Each has a column in `auth.users`.
+@derive(Copy)
+priv enum Kind { Confirmation, Recovery, ChangeNew, ChangeOld, Reauthentication }
+
+/// Issues a one-time token for the account. The hash is the real service's: SHA-224 of address and code.
+priv fn issue(k: Kind, email: str, pkce: bool) -> Stmt {
+    let (column, sent, code) = match k {
+        .Confirmation => ("confirmation_token", "confirmation_sent_at", "vivier.otp")
+        .Recovery => ("recovery_token", "recovery_sent_at", "vivier.otp")
+        .ChangeNew => ("email_change_token_new", "email_change_sent_at", "vivier.otp")
+        .ChangeOld => ("email_change_token_current", "email_change_sent_at", "vivier.otp2")
+        .Reauthentication => ("reauthentication_token", "reauthentication_sent_at", "vivier.otp")
+    }
+    stmt("with h as (
+            select $2::text || encode(sha224(convert_to(lower($1::text) || current_setting('$code'), 'UTF8')), 'hex') v
+          ), t as (
+            insert into auth.one_time_tokens(id, user_id, token_type, token_hash, relates_to, created_at, updated_at)
+            select gen_random_uuid(), $UID, '$column', v, lower($1::text), now() at time zone 'utc', now() at time zone 'utc' from h
+            on conflict (user_id, token_type) do update set token_hash = excluded.token_hash,
+               relates_to = excluded.relates_to, created_at = excluded.created_at, updated_at = excluded.updated_at
+          )
+          update auth.users set $column = (select v from h), $sent = now(), updated_at = now() where id = $UID",
+        [email.clone(), if pkce { "pkce_" } else { "" }])
+}
+
+/// Claims the right to send a mail now, when `column` says when the last one left.
+priv fn quiet(column: str, set: Settings) -> Stmt {
+    must("select 1 from auth.users where id = $UID and coalesce($column <= now() - $1::int * interval '1 ms', true) for update", ["${set.mail_wait_ms}"])
+}
+
+/// Which stored tokens a kind of link may use.
+priv fn token_types(kind: str) -> str {
+    match kind {
+        "signup" | "invite" => "confirmation_token", "recovery" | "magiclink" => "recovery_token",
+        "email" => "confirmation_token,recovery_token", "email_change" => "email_change_token_new,email_change_token_current", _ => ""
+    }
+}
+
+/// A one-time token that is still valid: its account, its column and its hash.
+priv struct Found { uid: str, column: str, hash: str }
+
+/// Finds a valid one-time token, by hash or by address and code.
+priv fn find_token(pool: sql.pg.Pool, kind: str, hash: str, email: str, code: str, set: Settings) -> Option<Found> needs { Wire } fails { Refusal, pg.Error } {
+    let rows = run(pool, [stmt("
+        with h as (
+          select case when $1::text <> '' then $1::text else encode(sha224(convert_to(lower($2::text) || $3::text, 'UTF8')), 'hex') end v
+        )
+        select t.user_id::text, t.token_type::text, t.token_hash, coalesce(u.banned_until > now(), false)::text
+          from auth.one_time_tokens t join auth.users u on u.id = t.user_id, h
+         where (t.token_hash = h.v or ($1::text = '' and t.token_hash = 'pkce_' || h.v))
+           and t.token_type::text = any(string_to_array($4::text, ',')) and u.deleted_at is null
+           and t.created_at > now() at time zone 'utc' - $5::int * interval '1 second' limit 1",
+        [hash.clone(), email.clone(), code.clone(), token_types(kind), "${set.otp_seconds}"])])?
+    if rows.is_empty() { return .None }
+    if rows[0][3] == "true" { fail banned(403) }
+    .Some(Found { uid: rows[0][0].clone(), column: rows[0][1].clone(), hash: rows[0][2].clone() })
+}
+
+/// Uses up a token, and confirms what it proves.
+priv fn consume(t: Found, set: Settings) -> Vec<Stmt> {
+    let take = must("delete from auth.one_time_tokens where user_id = $UID and token_type::text = $1 and token_hash = $2 returning 1", [t.column.clone(), t.hash.clone()])
+    if t.column.starts_with("email_change") { return [prepare(t.uid, "", set), take, finish_change()] }
+    [prepare(t.uid, "", set), take, stmt("update auth.users set ${t.column} = '' where id = $UID", []), confirm()]
+}
+
+/// Whether the account still has to confirm the other of its two addresses; marks this one as done if so.
+priv fn half_change(pool: sql.pg.Pool, t: Found, set: Settings) -> bool needs { Wire } fails { pg.Error } {
+    if !t.column.starts_with("email_change") || !set.secure_email_change { return false }
+    !run(pool, [prepare(t.uid, "", set), stmt("
+        with u as (
+          update auth.users set email_change_confirm_status = 1, ${t.column} = ''
+           where id = $UID and ${t.column} = $1 and email_change_confirm_status = 0
+             and coalesce(email_change_token_new, '') <> '' and coalesce(email_change_token_current, '') <> '' returning id
+        ), t as (delete from auth.one_time_tokens where token_type = '${t.column}' and user_id in (select id from u))
+        select id from u", [t.hash.clone()])])?.is_empty()
+}

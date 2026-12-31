@@ -1,0 +1,16 @@
+namespace vivier.api
+
+test "links only lead to addresses that the project allows" {
+    let set = Settings { redirects: ["app://**", "https://*.x.co/cb"], ..Settings.default() }
+    for good in ["http://127.0.0.1:8080/x", "https://a.x.co/cb", "app://home"] { assert allowed(good, set) == good }
+    for bad in ["", "https://evil.co/", "http://127.0.0.1@evil.co/", "http://127.0.0.1:1@evil.co/", "http://evil.co\\@127.0.0.1/", "http://127.0.0.1/\r\nX: y"] {
+        assert allowed(bad, set) == set.site_url
+    }
+}
+
+test "the ends of a pattern do not overlap" {
+    assert glob("ab*ba", "abba")
+    assert !glob("ab*ba", "aba")
+    assert glob("a*b*c", "a-b-c")
+    assert !glob("a*b*c", "a-c")
+}

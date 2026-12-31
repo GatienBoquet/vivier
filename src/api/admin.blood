@@ -1,0 +1,114 @@
+/// The Auth service's routes for administrators. Only the service role may use them.
+namespace vivier.api
+
+priv fn is_uuid(s: str) -> bool { s.len() == 36 && (try std.Uuid.parse(s)).is_ok() }
+
+/// Checks the format of a ban, such as `24h` or `none`.
+priv fn check_ban(ban: str) fails { Refusal } {
+    if ban != "none" && std.bytes.of_str(ban).any({ b => !(b >= '0' && b <= '9') && b != 'h' && b != 'm' && b != 's' }) {
+        fail auth_error(400, "validation_failed", "invalid format for ban duration")
+    }
+}
+
+priv fn admin(a: Auth, req: http.Request, path: str, query: str, c: Fields, redirect: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let token = req.bearer() ?? req.header("apikey") ?? ""
+    if token.is_empty() { fail auth_error(401, "no_authorization", "This endpoint requires a valid Bearer token") }
+    let .Some(who) = identify(token, a.now) else { fail bad_jwt("invalid JWT: unable to parse or verify signature") }
+    if who.role != "service_role" { fail auth_error(403, "not_admin", "User not allowed") }
+    let method = req.method()
+    if path == "invite" && method is .Post {
+        let u = invite(a, c)?
+        notify(a.set, a.set.invite, u.email, Notice { kind: "invite", hash: u.confirm_hash.clone(), code: u.code.clone() }, u, a.issuer, redirect)?
+        return reply(200, u.json)
+    }
+    if path == "admin/generate_link" && method is .Post { return reply(200, generate_link(a, c, redirect)?) }
+    if path == "admin/users" && method is .Get { return list_users(a, query)? }
+    if path == "admin/users" && method is .Post {
+        check_email(c.email)?
+        if look(a.pool, c.email, "", a.set)?.is_some() { fail email_exists() }
+        if c.password is .Some(p) { check_password(p, a.set)? }
+        return reply(200, read_user(a.pool, [prepare("", c.password ?? "", a.set), create(c.email, c.data, c.app, c.confirm, false, false)])?.json.clone())
+    }
+    let parts = path.split("/")
+    if parts.len() < 3 || parts[1] != "users" { fail unsupported_auth("this Auth endpoint") }
+    let uid = parts[2].clone()
+    if !is_uuid(uid) { fail auth_error(404, "validation_failed", "user_id must be an UUID") }
+    if look(a.pool, "", uid, a.set)?.is_none() { fail no_user() }
+    let start = prepare(uid, "", a.set)
+    if parts.len() > 3 {
+        if parts[3] != "factors" || parts.len() > 5 { fail unsupported_auth("this Auth endpoint") }
+        if parts.len() == 4 && method is .Get {
+            return reply(200, run(a.pool, [stmt("select coalesce((select $FACTORS from auth.users u where u.id = $1::uuid), '[]')::text", [uid.clone()])])?[0][0].clone())
+        }
+        if parts.len() == 5 && method is .Delete { return remove_factor(a, uid, parts[4])? }
+        fail wrong_method()
+    }
+    match method {
+        .Get => reply(200, read_user(a.pool, [start])?.json.clone())
+        .Put => reply(200, edit_user(a, uid, c)?)
+        .Delete => { let _ = run(a.pool, [start, stmt("delete from auth.users where id = $UID", [])])?; reply(200, "{}") }
+        _ => fail wrong_method()
+    }
+}
+
+priv fn list_users(a: Auth, query: str) -> http.Response needs { Wire } fails { pg.Error } {
+    let size = std.num.min(number(param(query, "per_page"), 50), 1000)
+    let skip = std.num.max(number(param(query, "page"), 1), 1) - 1
+    let rows = run(a.pool, [prepare("", "", a.set), stmt("
+        select jsonb_build_object('aud', 'authenticated', 'users', (select coalesce(jsonb_agg(j), '[]') from (
+                 select $USER_JSON j from auth.users u where deleted_at is null
+                  order by created_at desc, id limit $1::bigint offset $1::bigint * $2::bigint) x))::text,
+               (select count(*) from auth.users where deleted_at is null)::text", ["$size", "$skip"])])?
+    reply(200, rows[0][0].clone()).with_header("X-Total-Count", rows[0][1])
+}
+
+/// Changes an account without asking its owner.
+priv fn edit_user(a: Auth, uid: str, c: Fields) -> str needs { Wire } fails { Refusal, pg.Error } {
+    if c.password is .Some(p) { check_password(p, a.set)? }
+    check_ban(c.ban)?
+    let stmts: Vec<Stmt> = [prepare(uid, c.password ?? "", a.set), update(c.data, c.app)]
+    if !c.email.is_empty() {
+        check_email(c.email)?
+        if look(a.pool, c.email, "", a.set)? is .Some(u) && u.id != uid { fail email_exists() }
+        stmts.push(stmt("update auth.users set email_change = lower($1::text) where id = $UID and email <> lower($1::text)", [c.email.clone()]))
+        stmts.push(finish_change())
+    }
+    if !c.ban.is_empty() { stmts.push(stmt("update auth.users set banned_until = case $1::text when 'none' then null else now() + $1::text::interval end where id = $UID", [c.ban.clone()])) }
+    if c.confirm { stmts.push(confirm()) }
+    read_user(a.pool, stmts)?.json
+}
+
+/// Creates or reuses an account that has not been confirmed, and issues its invitation.
+priv fn invite(a: Auth, c: Fields) -> User needs { Wire } fails { Refusal, pg.Error } {
+    check_email(c.email)?
+    let known = look(a.pool, c.email, "", a.set)?
+    if known is .Some(u) && u.confirmed { fail email_exists() }
+    let stmts: Vec<Stmt> = if known is .Some(u) { [prepare(u.id, "", a.set), stmt("update auth.users set invited_at = now() where id = $UID", [])] }
+        else { [prepare("", "", a.set), create(c.email, c.data, "{}", false, true, false)] }
+    stmts.push(issue(.Confirmation, c.email, false))
+    read_user(a.pool, stmts)?
+}
+
+/// Makes a link without mailing it, creating the account when the kind of link allows it.
+priv fn generate_link(a: Auth, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
+    let kind = c.kind.clone()
+    let u = if kind == "invite" { invite(a, c)? } else {
+        if kind != "signup" && kind != "magiclink" && kind != "recovery" { fail unsupported_auth("this kind of link") }
+        check_email(c.email)?
+        let known = look(a.pool, c.email, "", a.set)?
+        if kind == "signup" { check_password(c.password ?? "", a.set)? }
+        let stmts: Vec<Stmt> = if known is .Some(found) {
+            if kind == "signup" && found.confirmed { fail email_exists() }
+            [prepare(found.id, "", a.set)]
+        } else {
+            if kind == "recovery" { fail auth_error(404, "user_not_found", "User with this email not found") }
+            // A link to sign in with a new address also confirms it.
+            kind = "signup"
+            [prepare("", c.password ?? "", a.set), create(c.email, c.data, "{}", false, false, false)]
+        }
+        stmts.push(issue(if kind == "signup" { .Confirmation } else { .Recovery }, c.email, false))
+        read_user(a.pool, stmts)?
+    }
+    let hash = if kind == "magiclink" || kind == "recovery" { u.recover_hash } else { u.confirm_hash }
+    "${u.json[0..u.json.len() - 1]},\"action_link\":${json_str(verify_url(a.issuer, hash, kind, redirect))},\"email_otp\":\"${u.code}\",\"hashed_token\":\"$hash\",\"verification_type\":\"$kind\",\"redirect_to\":${json_str(redirect)}}"
+}

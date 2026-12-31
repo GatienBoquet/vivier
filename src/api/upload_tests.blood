@@ -1,0 +1,15 @@
+namespace vivier.api
+
+test "a form gives its file and its fields" {
+    let body = "--xx\r\nContent-Disposition: form-data; name=\"cacheControl\"\r\n\r\n60\r\n--xx\r\nContent-Disposition: form-data; name=\"\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nline\r\n--x\r\n--xx--\r\n"
+    let up = read_form(std.bytes.of_str(body), "xx")?
+    assert up.bytes == std.bytes.of_str("line\r\n--x")
+    assert up.mime == "text/plain" && up.cache == "max-age=60"
+}
+
+test "a form without a file is refused" {
+    for body in ["", "--xx--\r\n", "--xx\r\nno end of headers\r\n--xx--", "--xx\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--xx--"] {
+        let up: Option<Upload> = try read_form(std.bytes.of_str(body), "xx")
+        assert up.is_none()
+    }
+}

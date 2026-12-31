@@ -1,0 +1,73 @@
+/// Mails with links and codes, sent over SMTP on this machine only, normally to Mailpit.
+namespace vivier.api
+
+/// Reads one SMTP answer and checks its code.
+priv fn expect(fd: std.os.Fd, code: str) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut b, 2048)? > 0 {
+        let text = b.to_str()?
+        let lines = text.trim().lines()
+        // The last line of an answer has a space after its code.
+        if !text.ends_with("\n") || !lines[lines.len() - 1].starts_with("$code ") { continue }
+        return
+    }
+    fail std.Malformed { at: 0 }
+}
+
+/// Sends one mail.
+priv fn post(set: Settings, to: str, subject: str, html: str) needs { std.sys.Net } fails { Refusal } {
+    if set.smtp_port == 0 { return }
+    let body = std.enc.base64_str(std.bytes.of_str(html), .Standard)
+    let mail = "From: ${set.sender_name} <${set.sender}>\r\nTo: <$to>\r\nSubject: =?UTF-8?B?${std.enc.base64_str(std.bytes.of_str(subject), .Standard)}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+    let i: u64 = 0
+    while i < body.len() { let end = std.num.min(i + 76, body.len()); mail.push(body[i..end]); mail.push("\r\n"); i = end }
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), set.smtp_port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        expect(fd, "220")?
+        for step in [("EHLO localhost\r\n", "250"), ("MAIL FROM:<${set.sender}>\r\n", "250"), ("RCPT TO:<$to>\r\n", "250"), ("DATA\r\n", "354"), ("$mail.\r\n", "250"), ("QUIT\r\n", "221")] {
+            std.sys.Net.send(fd, std.bytes.of_str(step.0))?
+            expect(fd, step.1)?
+        }
+    } catch { _ => fail auth_error(500, "unexpected_failure", "Error sending email on port ${set.smtp_port}") }
+}
+
+/// Fills `{{ .Name }}` in a template. A value inside the query of a link is percent-encoded, and any other is
+/// escaped as HTML, as Go's templates do.
+pub fn fill(html: str, values: Vec<(str, str)>) -> str {
+    let out = ""
+    let rest = html.clone()
+    while (try std.text.split_once(rest, "{{")) is .Ok(before) {
+        let tag = std.text.split_once(before.after, "}}") catch { NotFound => break }
+        out.push(before.before)
+        let name = tag.before.trim()
+        if values.find({ v => name == ".${v.0}" }) is .Some(v) {
+            let quote = out.rfind("\"") catch { NotFound => 0 }
+            let in_query = out[0..quote].ends_with("href=") && out[quote..out.len()].contains("?")
+            if in_query { std.url.encode_component(mut out, v.1) }
+            else { out.push(v.1.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&#34;").replace("'", "&#39;")) }
+        }
+        rest = tag.after.clone()
+    }
+    out.push(rest)
+    out
+}
+
+/// A mail for a one-time token: what kind of link, its hash and its code.
+priv struct Notice { kind: str, hash: str, code: str }
+
+/// Mails a link and a code to `to`, about the account `u`.
+priv fn notify(set: Settings, t: Template, to: str, n: Notice, u: User, issuer: str, redirect: str) needs { std.sys.Net } fails { Refusal } {
+    post(set, to, t.subject, fill(t.html, [
+        ("ConfirmationURL", verify_url(issuer, n.hash, n.kind, redirect)), ("Token", n.code.clone()), ("TokenHash", n.hash.clone()),
+        ("SiteURL", set.site_url.clone()), ("RedirectTo", redirect.clone()), ("Email", u.email.clone()), ("NewEmail", u.new_email.clone()),
+    ]))?
+}
+
+/// The link that uses a one-time token, and then leads to `redirect`.
+priv fn verify_url(issuer: str, hash: str, kind: str, redirect: str) -> str {
+    let target = redirect.clone()
+    // Like the real service, which leaves simple addresses readable.
+    if redirect.contains("&") || redirect.contains("=") || redirect.contains("#") { target = ""; std.url.encode_component(mut target, redirect) }
+    "$issuer/verify?token=$hash&type=$kind&redirect_to=$target"
+}

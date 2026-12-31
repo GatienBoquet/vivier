@@ -1,0 +1,57 @@
+/// Reading an uploaded file, sent raw or as a form.
+namespace vivier.api
+
+/// A file as sent: its bytes, type, cache lifetime, and the caller's own metadata.
+priv struct Upload { bytes: Vec<u8>, mime: str, cache: str, meta: str }
+
+priv fn bad_form() -> Refusal { storage_error(400, "InvalidRequest", "invalid_request", "Invalid multipart body") }
+
+/// The value of `name="..."` in a header.
+priv fn quoted(head: str, name: str) -> Option<str> {
+    try { std.text.split_once(std.text.split_once(head, "; $name=\"")?.after, "\"")?.before }
+}
+
+/// Where `what` starts in `all`.
+priv fn find_in(all: [u8], what: str) -> Option<u64> {
+    let at = std.bytes.find(all, 0, all.len(), std.bytes.of_str(what))
+    if at >= all.len() { .None } else { .Some(at) }
+}
+
+priv fn read_upload(req: http.Request) -> Upload fails { Refusal } {
+    let mime = req.header("content-type") ?? "application/octet-stream"
+    if !mime.starts_with("multipart/form-data") {
+        return Upload { bytes: req.body_bytes().to_vec(), mime, cache: req.header("cache-control") ?? "no-cache", meta: "{}" }
+    }
+    let boundary = std.text.split_once(mime, "boundary=") catch { NotFound => fail bad_form() }
+    read_form(req.body_bytes(), boundary.after.split(";")[0].replace("\"", "").trim())?
+}
+
+/// Reads the file and the fields of a form.
+priv fn read_form(body: [u8], boundary: str) -> Upload fails { Refusal } {
+    let up = Upload { bytes: [], mime: "application/octet-stream", cache: "no-cache", meta: "{}" }
+    let has_file = false
+    // The first boundary has no line break before it.
+    let next = (find_in(body, "--$boundary") ?? fail bad_form()) + boundary.len() + 2
+    while find_in(body[next..body.len()], "\r\n--$boundary") is .Some(length) {
+        let part = body[next..next + length]
+        next += length + boundary.len() + 4
+        let split = find_in(part, "\r\n\r\n") ?? fail bad_form()
+        let head = std.text.from_utf8_slice(part[0..split]) catch { std.Malformed { .. } => fail bad_form() }
+        let content = part[split + 4..part.len()]
+        if quoted(head, "filename").is_some() {
+            up.bytes = content.to_vec()
+            for line in head.lines() { if std.text.ascii_lower_str(line).starts_with("content-type:") { up.mime = line["content-type:".len()..line.len()].trim() } }
+            has_file = true
+            continue
+        }
+        let value = std.text.from_utf8_slice(content) catch { std.Malformed { .. } => fail bad_form() }
+        match quoted(head, "name") ?? "" {
+            "cacheControl" => up.cache = "max-age=$value"
+            "metadata" => up.meta = value
+            "contentType" => up.mime = value
+            _ => {}
+        }
+    }
+    if !has_file { fail bad_form() }
+    up
+}

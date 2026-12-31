@@ -1,0 +1,54 @@
+/// SQL text with its values, and running it as somebody.
+namespace vivier.api
+
+/// Every service a request needs to reach Postgres.
+pub layer Wire = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, crypto.Crypto, tls.Tls }
+
+/// SQL text being built, with its bound values.
+pub struct Stmt { text: str, params: Vec<pg.Param> }
+
+/// SQL with its values.
+priv fn stmt(text: str, values: Vec<str>) -> Stmt {
+    Stmt { text: text.clone(), params: [pg.Param.text(v) for v in values] }
+}
+
+fn Stmt.bind(mut s: Stmt, value: str) {
+    s.params.push(pg.Param.text(value))
+    s.text.push("$$${s.params.len()}")
+}
+
+/// Runs `sql`, and cancels the whole transaction unless it returned a row. Two requests may use the same
+/// link, code or challenge at the same moment: the second waits for the first, finds nothing, and fails
+/// with [[lost]].
+priv fn must(sql: str, values: Vec<str>) -> Stmt { stmt("with x as ($sql) select 1/count(*) from x", values) }
+
+/// Whether a [[must]] found nothing.
+priv fn lost(e: pg.Error) -> bool { if e is .Server(s) { s.code == "22012" } else { false } }
+
+/// Runs statements in one round trip and one transaction; returns the last one's rows, with NULL as "".
+fn run(pool: sql.pg.Pool, move stmts: Vec<Stmt>) -> Vec<Vec<str>> needs { Wire } fails { pg.Error } {
+    let lease = pool.acquire() catch { _ => fail pg.Error.Closed }
+    let p = pg.Pipeline.new()
+    for s in stmts { p.add_query_stmt(s.text, s.params.clone(), std.hash.fnv1a(std.bytes.of_str(s.text)), .Auto) }
+    let got = try lease.conn.run_pipeline(move p)
+    // A connection that failed in the middle of an answer cannot be trusted with the next request.
+    if got is .Err(_) { pool.discard(move lease) } else { pool.release(move lease) }
+    let out: Vec<Vec<str>> = []
+    for r in (move got)? {
+        match r {
+            .Error(e) => fail pg.Error.Server(e.clone())
+            .Query(q) => out = [[cell(row, i) for i in 0..row.len()] for row in q.rows]
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A number from Postgres or from a query, or `or` when it is not one.
+priv fn number(text: str, or: u64) -> u64 { std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => or } }
+
+priv fn cell(row: Vec<Option<Vec<u8>>>, i: u64) -> str {
+    let .Some(bytes) = row[i] else { return "" }
+    // The connection's encoding is UTF-8.
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "" }
+}
