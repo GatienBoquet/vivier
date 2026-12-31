@@ -187,11 +187,12 @@ priv fn range(offset: u64, shown: u64, total: str) -> str {
 }
 
 /// Answers a read with the rows that were found.
-priv fn show(head: bool, f: Form, row: Vec<str>, offset: u64) -> http.Response fails { Refusal } {
+priv fn show(head: bool, f: Form, row: Vec<str>, offset: u64) -> http.Response {
     let shown = number(row[1], 0)
     let total = number(row[2], 0)
     if !row[2].is_empty() && offset > total {
-        fail explained(416, "PGRST103", "Requested range not satisfiable", json_str("An offset of $offset was requested, but there are only $total rows."), "null")
+        let r = explained(416, "PGRST103", "Requested range not satisfiable", json_str("An offset of $offset was requested, but there are only $total rows."), "null")
+        return reply(r.status, r.body).with_header("Content-Range", "*/$total")
     }
     let status: u16 = if !row[2].is_empty() && shown < total { 206 } else { 200 }
     let r = if head { http.Response.empty(status) } else { http.Response.text(status, row[0].clone()) }
@@ -231,7 +232,7 @@ priv fn rest(pool: sql.pg.Pool, known: Known, req: http.Request, table: str, bod
         add_answer(mut s, f, .Rows, false, total, "")
         let row = finish(pool, work, before, s)?
         if f.name == "one" && row[1] != "1" { fail not_one(number(row[1], 0)) }
-        return show(method is .Head, f, row, q.root.offset)?
+        return show(method is .Head, f, row, q.root.offset)
     }
 
     // The write itself knows the table by its name, and what reads its result by an alias.
@@ -330,5 +331,5 @@ priv fn call(pool: sql.pg.Pool, known: Known, req: http.Request, name: str, body
     let row = finish(pool, Work { who, schema, f: f.clone(), w, set: known.api.clone(), only_reads: is_read || chosen.only_reads, table: name.clone() }, before, s)?
     if chosen.is_void { return http.Response.no_content().with_header("Content-Range", range(q.root.offset, number(row[1], 0), row[2])) }
     if f.name == "one" && chosen.is_set && row[1] != "1" { fail not_one(number(row[1], 0)) }
-    show(method is .Head, f, row, q.root.offset)?
+    show(method is .Head, f, row, q.root.offset)
 }

@@ -9,6 +9,14 @@ pub const SECRET_KEY: str = "sb_secret_N7UND0UgjKTVK-Uodkm0Hg_xSvEMPvz"
 /// Who is asking: the database role, and the token's claims as JSON.
 pub struct Caller { role: str, claims: str }
 
+/// Signs a token.
+priv fn sign(payload: str) -> Option<str> needs { crypto.Crypto } {
+    try {
+        let key = jwt.SigningKey.hs256(std.bytes.of_str(JWT_SECRET))?
+        jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "JWT"), std.bytes.of_str(payload), key)?
+    }
+}
+
 /// Checks a token or key and says who it belongs to.
 priv fn identify(token: str, now: i64) -> Option<Caller> needs { crypto.Crypto } {
     if token == PUBLISHABLE_KEY { return .Some(Caller { role: "anon", claims: "{\"role\":\"anon\"}" }) }

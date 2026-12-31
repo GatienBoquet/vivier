@@ -1,0 +1,147 @@
+/// Writing, copying and moving files.
+namespace vivier.api
+
+/// An object to write: whose it is, its metadata and the caller's own, both as JSON, and whether it may replace
+/// another one.
+priv struct Entry { bucket: str, name: str, version: str, owner: str, meta: str, own: str, replace: bool }
+
+/// Names that every file store accepts.
+priv fn is_key(name: str) -> bool {
+    !name.is_empty() && name.len() <= 1024 && !std.bytes.of_str(name).any({ b =>
+        !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || std.bytes.find(b"_/!.*'() &$=@;:+,?-", 0, 19, [b]) < 19) })
+}
+
+/// The account of a caller, if it is one.
+priv fn owner_of(who: Caller) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(who.claims)).str_or("sub", "")? } catch { std.json.Bad { .. } => "" }
+}
+
+/// The version of an object that is there now, or nothing.
+priv fn current_version(s: Store, bucket: str, name: str) -> str needs { Wire } fails { pg.Error } {
+    let rows = run(s.admins, [stmt("select version from storage.objects where bucket_id = $1 and name = $2 and archived_at is null", [bucket.clone(), name.clone()])])?
+    if rows.is_empty() { "" } else { rows[0][0].clone() }
+}
+
+/// Records an object as `who`, in place of the version `old` if there is one, and returns its id. With `only_try`
+/// nothing is kept: it tells whether the caller may.
+priv fn record(s: Store, who: Caller, e: Entry, move old: str, only_try: bool) -> str needs { Wire } fails { Refusal, pg.Error } {
+    // Another upload may write the same object first: look again, and replace what is there now.
+    loop {
+        if !old.is_empty() && !e.replace { fail duplicate() }
+        let meta = "$5::jsonb || jsonb_build_object('lastModified', to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))"
+        let values: Vec<str> = [e.bucket.clone(), e.name.clone(), e.version.clone(), e.owner.clone(), e.meta.clone(), e.own.clone()]
+        // No `returning` on insert: a policy may allow writing without reading.
+        let stmts: Vec<Stmt> = if old.is_empty() {
+            [become(who, false), stmt("insert into storage.objects(bucket_id, name, owner, owner_id, version, metadata, user_metadata)
+                                       values ($1, $2, nullif($4, '')::uuid, nullif($4, ''), $3, $meta, nullif($6, '')::jsonb)", values)]
+        } else {
+            values.push(old.clone())
+            [become(who, false), stmt("update storage.objects set version = $3, metadata = $meta, user_metadata = nullif($6, '')::jsonb,
+                                              owner = nullif($4, '')::uuid, owner_id = nullif($4, '')
+                                        where bucket_id = $1 and name = $2 and version = $7 returning 1", values)]
+        }
+        let done = try { let rows = run_all(s.users, stmts, only_try)?; old.is_empty() || !rows[1].is_empty() } catch {
+            pg.Error.Server(x) => if x.is_unique() && e.replace { false } else { fail refused(pg.Error.Server(x)) }
+            x => fail x
+        }
+        if done {
+            if only_try { return "" }
+            drop_file(s, old)
+            let rows = run(s.admins, [stmt("select id::text from storage.objects where bucket_id = $1 and name = $2 and archived_at is null", [e.bucket.clone(), e.name.clone()])])?
+            return if rows.is_empty() { "" } else { rows[0][0].clone() }
+        }
+        let current = current_version(s, e.bucket, e.name)?
+        if current == old { fail denied() }
+        old = current
+    }
+}
+
+/// Keeps a content under a new version.
+priv fn keep(s: Store, bytes: Vec<u8>) -> str needs { Wire } fails { Refusal } {
+    let version = (std.Uuid.v4() catch { _ => fail no_disk() }).text()
+    std.sys.Fs.make_dir_all(s.files) catch { std.sys.IoError { .. } => fail no_disk() }
+    std.sys.Fs.write("${s.files}/$version", bytes) catch { std.sys.IoError { .. } => fail no_disk() }
+    version
+}
+
+/// Creates the object of an upload, or replaces it, as `who` and for `owner`. With `must_exist` it only replaces.
+/// Returns its version and id.
+priv fn store(s: Store, who: Caller, owner: str, bucket: str, name: str, req: http.Request, replace: bool, must_exist: bool) -> (str, str) needs { Wire } fails { Refusal, pg.Error } {
+    if !is_key(name) || name.contains("//") || name.starts_with("/") { fail bad_key(name) }
+    let rows = run(s.admins, [stmt("
+        select coalesce(file_size_limit, 0)::text, coalesce(array_to_string(allowed_mime_types, ','), ''),
+               coalesce((select version from storage.objects where bucket_id = b.id and name = $2 and archived_at is null), '')
+          from storage.buckets b where id = $1", [bucket.clone(), name.clone()])])?
+    if rows.is_empty() { fail no_bucket() }
+    let up = read_upload(req)?
+    let size = up.bytes.len()
+    let limit = number(rows[0][0], 0)
+    if limit > 0 && size > limit { fail storage_error(413, "EntityTooLarge", "Payload too large", "The object exceeded the maximum allowed size") }
+    let mime = up.mime.split(";")[0].trim()
+    if !rows[0][1].is_empty() && !rows[0][1].split(",").any({ t => glob(t, mime) }) { fail storage_error(415, "InvalidMimeType", "invalid_mime_type", "mime type ${up.mime} is not supported") }
+    let old = rows[0][2].clone()
+    if old.is_empty() && must_exist { fail no_object() }
+
+    let version = keep(s, up.bytes)?
+    errdefer drop_file(s, version)
+    let encoding = if up.encoding.is_empty() { "" } else { ",\"contentEncoding\":${json_str(up.encoding)}" }
+    let meta = "{\"eTag\":\"\\\"${std.enc.hex_str(std.crypto.md5(up.bytes))}\\\"\",\"size\":$size,\"mimetype\":${json_str(up.mime)},\"cacheControl\":${json_str(up.cache)},\"contentLength\":$size,\"httpStatusCode\":200$encoding}"
+    let id = record(s, who, Entry { bucket: bucket.clone(), name: name.clone(), version: version.clone(), owner: owner.clone(), meta, own: up.meta.clone(), replace }, old, false)?
+    (version, id)
+}
+
+/// Uploads as the caller.
+priv fn write(s: Store, who: Caller, bucket: str, name: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let is_update = req.method() is .Put
+    let (version, id) = store(s, who, owner_of(who), bucket, name, req, is_update || (req.header("x-upsert") ?? "") == "true", is_update)?
+    reply(200, "{\"Key\":${json_str("$bucket/$name")},\"Id\":\"$id\",\"version\":\"$version\"}")
+}
+
+/// Where a copy or a move goes from and to.
+priv struct Trip { bucket: str, name: str, to_bucket: str, to_name: str }
+
+priv fn trip(body: str) -> Trip fails { Refusal } {
+    let t = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        let bucket = c.field("bucketId")?.as_str()?
+        Trip { bucket, name: c.field("sourceKey")?.as_str()?, to_bucket: c.str_or("destinationBucket", bucket)?, to_name: c.field("destinationKey")?.as_str()? }
+    } catch { _ => fail bad_request("body must have required properties 'bucketId', 'sourceKey' and 'destinationKey'") }
+    if !is_key(t.to_name) { fail bad_key(t.to_name) }
+    t
+}
+
+/// Copies an object, with its metadata or with changes to it.
+priv fn copy(s: Store, who: Caller, req: http.Request, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let t = trip(body)?
+    let rows = run(s.users, [become(who, true), stmt("
+        select version, (case when coalesce(b->>'copyMetadata', 'true') in ('true', '1') then metadata
+                              else (metadata || coalesce(b->'metadata', '{}')) - case when b->'metadata'->>'contentEncoding' = '' then 'contentEncoding' else '' end end)::text,
+               case when coalesce(b->>'copyMetadata', 'true') in ('true', '1') then coalesce(user_metadata::text, '') else '' end,
+               (coalesce(b->>'copyMetadata', 'true') in ('true', '1'))::text
+          from storage.objects, (select $3::jsonb b) _ where bucket_id = $1 and name = $2 and archived_at is null", [t.bucket.clone(), t.name.clone(), body.clone()])])?
+    if rows.is_empty() || !is_uuid(rows[0][0]) { fail no_object() }
+    let r = rows[0]
+    let bytes = std.sys.Fs.read("${s.files}/${r[0]}") catch { std.sys.IoError { .. } => fail no_object() }
+    let version = keep(s, bytes)?
+    errdefer drop_file(s, version)
+    let own = if r[3] == "true" { r[2].clone() } else { own_metadata(req) }
+    let entry = Entry { bucket: t.to_bucket.clone(), name: t.to_name.clone(), version: version.clone(), owner: owner_of(who), meta: r[1].clone(), own, replace: (req.header("x-upsert") ?? "") == "true" }
+    let id = record(s, who, entry, current_version(s, t.to_bucket, t.to_name)?, false)?
+    let shown = run(s.admins, [stmt("
+        select (jsonb_build_object('Id', id, 'Key', bucket_id || '/' || name) || to_jsonb(o) - 'path_tokens' || jsonb_build_object('owner', coalesce(owner::text, ''), 'owner_id', coalesce(owner_id, '')))::text from storage.objects o where id = $1::uuid", [id])])?
+    if shown.is_empty() { fail no_object() }
+    reply(200, shown[0][0].clone())
+}
+
+/// Moves an object. Its content stays where it is, because its version does not change.
+priv fn move_object(s: Store, who: Caller, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let t = trip(body)?
+    let from: Vec<str> = [t.bucket.clone(), t.name.clone()]
+    if run(s.users, [become(who, true), stmt("select 1 from storage.objects where bucket_id = $1 and name = $2 and archived_at is null", from)])?.is_empty() { fail no_object() }
+    let rows = run(s.users, [become(who, false), stmt("
+        update storage.objects set bucket_id = $3, name = $4, owner = nullif($5, '')::uuid, owner_id = nullif($5, '')
+         where bucket_id = $1 and name = $2 and archived_at is null returning id::text, version",
+        [t.bucket.clone(), t.name.clone(), t.to_bucket.clone(), t.to_name.clone(), owner_of(who)])]) catch { e => fail refused(e) }
+    if rows.is_empty() { fail denied() }
+    reply(200, "{\"message\":\"Successfully moved\",\"Id\":\"${rows[0][0]}\",\"Key\":${json_str("${t.to_bucket}/${t.to_name}")},\"version\":\"${rows[0][1]}\"}")
+}

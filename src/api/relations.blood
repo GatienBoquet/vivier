@@ -102,9 +102,14 @@ priv fn relation(pool: sql.pg.Pool, known: Known, schema: str, table: str, targe
     if rows.is_empty() {
         let there = run(pool, [stmt(FIND_TABLE, [schema.clone(), table.clone()])]) catch { e => fail database_error(e, "$schema.$table", false) }
         if there.is_empty() { fail no_table("$schema.$table") }
+        let near = run(pool, [stmt("
+            select distinct o.relname::text from pg_constraint c join pg_class o on o.oid in (c.conrelid, c.confrelid)
+             where c.contype = 'f' and to_regclass(format('%I.%I', $1::text, $2::text)) in (c.conrelid, c.confrelid) order by 1", [schema.clone(), table.clone()])]) catch { _ => [] }
+        let meant: Option<str> = if near.any({ r => r[0] == target }) { .None } else { nearest(target, [r[0].clone() for r in near if r[0] != table], 33) }
         let by = if hint.is_empty() { "" } else { " using the hint '$hint'" }
         fail explained(400, "PGRST200", "Could not find a relationship between '$table' and '$target' in the schema cache",
-            json_str("Searched for a foreign key relationship between '$table' and '$target'$by in the schema '$schema', but no matches were found."), "null")
+            json_str("Searched for a foreign key relationship between '$table' and '$target'$by in the schema '$schema', but no matches were found."),
+            if meant is .Some(m) { json_str("Perhaps you meant '$m' instead of '$target'.") } else { "null" })
     }
     if rows.len() > 1 {
         let ways = std.text.join([r[7].clone() for r in rows], ", ")

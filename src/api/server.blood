@@ -56,7 +56,9 @@ priv layer Front: http.Exchange {
 priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Known, issuer: str, home: Home): http.WorkerHandler needs { Wire } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let now = std.time.wall_ns() / 1_000_000_000
-        let path = req.param(0) ?? ""
+        let path = ""
+        // A path with a broken escape names nothing.
+        std.url.decode_component(req.param(0) ?? "", mut path) catch { std.Malformed { .. } => path = "" }
         let service = meta.route_id % 4
         // Only uploads may hold something else than text, and they read the bytes themselves.
         let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => "" }
@@ -65,7 +67,7 @@ priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Known, issuer: s
                 REST => rest(users, known, req, path, body, now)?
                 FUNCTIONS => call(users, known, req, path, body, now)?
                 AUTH => auth(Auth { pool: admins, set: home.settings, issuer, now }, req, path, body)?
-                _ => storage(Store { users, admins, files: if home.dir.is_empty() { "" } else { "${home.dir}/files" } }, req, path, body, now)?
+                _ => storage(Store { users, admins, files: if home.dir.is_empty() { "" } else { "${home.dir}/files" }, now }, req, path, body)?
             }
         } catch {
             Refusal { status, body } => reply(status, body)

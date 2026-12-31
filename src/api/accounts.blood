@@ -209,11 +209,7 @@ priv fn session(pool: sql.pg.Pool, move stmts: Vec<Stmt>, issuer: str, missing: 
          where s.id = nullif(current_setting('vivier.sid', true), '')::uuid and coalesce(u.banned_until < now(), true)", [issuer.clone()]))
     let rows = run(pool, move stmts) catch { e => if lost(e) { [] } else { fail e } }
     if rows.is_empty() { fail Refusal { status: missing.status, body: missing.body.clone() } }
-    let token: Option<str> = try {
-        let key = jwt.SigningKey.hs256(std.bytes.of_str(JWT_SECRET))?
-        jwt.sign_raw_payload(jwt.Header.with_typ(.HS256, "JWT"), std.bytes.of_str(rows[0][0]), key)?
-    }
-    let .Some(signed) = token else { fail auth_error(500, "unexpected_failure", "Could not sign the token") }
+    let .Some(signed) = sign(rows[0][0]) else { fail auth_error(500, "unexpected_failure", "Could not sign the token") }
     "{\"access_token\":\"$signed\",${rows[0][1][1..rows[0][1].len()]}"
 }
 

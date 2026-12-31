@@ -46,7 +46,7 @@ fn run_all(pool: sql.pg.Pool, move stmts: Vec<Stmt>, take_back: bool) -> Vec<Vec
         match r {
             .Error(e) => { if take_back && out.len() == stmts.len() - 1 { break }; fail pg.Error.Server(e.clone()) }
             .Query(q) => out.push([[cell(row, i) for i in 0..row.len()] for row in q.rows])
-            _ => {}
+            _ => out.push([])
         }
     }
     out

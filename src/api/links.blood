@@ -1,0 +1,88 @@
+/// Signed links, which let anyone read or write one object for a while.
+namespace vivier.api
+
+/// How long a link to upload works.
+priv const UPLOAD_SECONDS: i64 = 7200
+
+/// Signs a link. A question mark in the path would end it.
+priv fn signed_link(kind: str, path: str, claims: str, now: i64, seconds: i64) -> (str, str) needs { crypto.Crypto } fails { Refusal } {
+    let token = sign("{\"url\":${json_str(path)},$claims,\"iat\":$now,\"exp\":${now + seconds}}") ?? fail storage_error(500, "InternalError", "Internal", "Could not sign the link")
+    ("/object/$kind/${path.replace("?", "%3F")}?token=$token", token)
+}
+
+/// Signs links to read one object, or those that the body lists.
+priv fn sign_reads(s: Store, who: Caller, path: str, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let one = try std.text.split_once(path, "/")
+    let bucket = if one is .Ok(p) { p.before.clone() } else { path.clone() }
+    let (seconds, names): (i64, Vec<str>) = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(body))
+        let names: Vec<str> = []
+        if one is .Ok(p) { names.push(p.after.clone()) } else {
+            let all = c.field("paths")?
+            while all.next_elem()? is .Some(x) { names.push(x.as_str()?) }
+        }
+        (c.field("expiresIn")?.as_i64()?, names)
+    } catch { _ => fail bad_request("body must have required property 'expiresIn'") }
+    if seconds < 1 { fail bad_request("body/expiresIn must be >= 1") }
+    let rows = run(s.users, [become(who, true), stmt("select name from storage.objects where bucket_id = $1 and name = any($2) and archived_at is null",
+        [bucket.clone(), pg.encode_text_array([.Some(n.clone()) for n in names])])])?
+    let links: Vec<str> = []
+    for n in names {
+        if !rows.any({ r => r[0] == n }) {
+            if one is .Ok(_) { fail no_object() }
+            links.push("{\"error\":\"Either the object does not exist or you do not have access to it\",\"path\":${json_str(n)},\"signedURL\":null}")
+            continue
+        }
+        let (url, _) = signed_link("sign", "$bucket/$n", "\"scope\":\"download\"", s.now, seconds)?
+        links.push(if one is .Ok(_) { "{\"signedURL\":${json_str(url)}}" } else { "{\"error\":null,\"path\":${json_str(n)},\"signedURL\":${json_str(url)}}" })
+    }
+    reply(200, if one is .Ok(_) { links[0].clone() } else { "[${std.text.join(links, ",")}]" })
+}
+
+/// Signs a link to upload an object, if the caller may do that.
+priv fn sign_write(s: Store, who: Caller, path: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let (bucket, name) = place_of(std.text.strip_prefix(path, "sign/") catch { NotFound => fail unsupported("this Storage endpoint") })?
+    if !is_key(name) { fail bad_key(name) }
+    let owner = owner_of(who)
+    let replace = (req.header("x-upsert") ?? "") == "true"
+    record(s, who, Entry { bucket: bucket.clone(), name: name.clone(), version: "", owner: owner.clone(), meta: "{}", own: own_metadata(req), replace }, current_version(s, bucket, name)?, true)?
+    let (url, token) = signed_link("upload/sign", "$bucket/$name", "\"owner\":${or_null(owner)},\"upsert\":$replace,\"scope\":\"upload\"", s.now, UPLOAD_SECONDS)?
+    reply(200, "{\"url\":${json_str(url)},\"token\":\"$token\"}")
+}
+
+/// What a signed link allows: until when, for whom, and whether it may replace an object.
+priv struct Link { until: i64, owner: str, replace: bool }
+
+/// Checks the token of a link to `path`.
+priv fn check_link(s: Store, req: http.Request, path: str, scope: str) -> Link needs { crypto.Crypto } fails { Refusal } {
+    let token = asked(req, "token") ?? fail bad_request("querystring must have required property 'token'")
+    let (url, kind, link): (str, str, Link) = try {
+        let key = jwt.VerifyingKey.hs256(std.bytes.of_str(JWT_SECRET))?
+        let c = std.json.Cursor.new(std.bytes.of_str(jwt.verify(token, key, jwt.Validation.new(.HS256, s.now))?.payload_json))
+        (c.str_or("url", "")?, c.str_or("scope", "")?, Link { until: c.i64_or("exp", 0)?, owner: c.str_or("owner", "")?, replace: c.bool_or("upsert", false)? })
+    } catch {
+        jwt.Error.Expired { .. } => fail storage_error(400, "InvalidJWT", "InvalidJWT", "\"exp\" claim timestamp check failed")
+        jwt.Error.InvalidSignature => fail storage_error(400, "InvalidJWT", "InvalidJWT", "signature verification failed")
+        _ => fail storage_error(400, "InvalidJWT", "InvalidJWT", "Invalid Compact JWS")
+    }
+    if kind != scope { fail storage_error(400, "InvalidSignature", "InvalidSignature", "Token is not scoped for $scope") }
+    if url != path { fail storage_error(400, "InvalidSignature", "InvalidSignature", "Invalid signature") }
+    link
+}
+
+priv fn read_signed(s: Store, path: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let link = check_link(s, req, path, "download")?
+    // The library writes the whole header: `Date: `, the date, and a line break.
+    let line = http.date_header(std.time.Timestamp { ns: link.until * 1_000_000_000 })
+    let date = std.text.from_utf8_slice(line[6..35]) catch { std.Malformed { .. } => "0" }
+    read(s, .None, path, req, date)?
+}
+
+priv fn write_signed(s: Store, path: str, req: http.Request) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let place = std.text.strip_prefix(path, "sign/") catch { NotFound => fail unsupported("this Storage endpoint") }
+    let link = check_link(s, req, place, "upload")?
+    let (bucket, name) = place_of(place)?
+    // The caller's right to upload was checked when the link was signed.
+    let (version, _) = store(s, Caller { role: "service_role", claims: "{\"role\":\"service_role\"}" }, link.owner, bucket, name, req, link.replace, false)?
+    reply(200, "{\"Key\":${json_str(place)},\"version\":\"$version\"}")
+}

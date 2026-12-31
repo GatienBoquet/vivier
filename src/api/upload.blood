@@ -1,8 +1,8 @@
 /// Reading an uploaded file, sent raw or as a form.
 namespace vivier.api
 
-/// A file as sent: its bytes, type, cache lifetime, and the caller's own metadata.
-priv struct Upload { bytes: Vec<u8>, mime: str, cache: str, meta: str }
+/// A file as sent: its bytes, type, cache lifetime, the caller's own metadata, and how it is compressed.
+priv struct Upload { bytes: Vec<u8>, mime: str, cache: str, meta: str, encoding: str }
 
 priv fn bad_form() -> Refusal { storage_error(400, "InvalidRequest", "invalid_request", "Invalid multipart body") }
 
@@ -17,10 +17,16 @@ priv fn find_in(all: [u8], what: str) -> Option<u64> {
     if at >= all.len() { .None } else { .Some(at) }
 }
 
+/// The caller's own metadata of an upload without a form, which a header holds.
+priv fn own_metadata(req: http.Request) -> str {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(req.header("x-metadata") ?? ""), .Standard) catch { std.Malformed { .. } => [] }
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => "" }
+}
+
 priv fn read_upload(req: http.Request) -> Upload fails { Refusal } {
     let mime = req.header("content-type") ?? "application/octet-stream"
     if !mime.starts_with("multipart/form-data") {
-        return Upload { bytes: req.body_bytes().to_vec(), mime, cache: req.header("cache-control") ?? "no-cache", meta: "{}" }
+        return Upload { bytes: req.body_bytes().to_vec(), mime, cache: req.header("cache-control") ?? "no-cache", meta: own_metadata(req), encoding: req.header("content-encoding") ?? "" }
     }
     let boundary = std.text.split_once(mime, "boundary=") catch { NotFound => fail bad_form() }
     read_form(req.body_bytes(), boundary.after.split(";")[0].replace("\"", "").trim())?
@@ -28,7 +34,7 @@ priv fn read_upload(req: http.Request) -> Upload fails { Refusal } {
 
 /// Reads the file and the fields of a form.
 priv fn read_form(body: [u8], boundary: str) -> Upload fails { Refusal } {
-    let up = Upload { bytes: [], mime: "application/octet-stream", cache: "no-cache", meta: "{}" }
+    let up = Upload { bytes: [], mime: "application/octet-stream", cache: "no-cache", meta: "{}", encoding: "" }
     let has_file = false
     // The first boundary has no line break before it.
     let next = (find_in(body, "--$boundary") ?? fail bad_form()) + boundary.len() + 2
@@ -49,6 +55,7 @@ priv fn read_form(body: [u8], boundary: str) -> Upload fails { Refusal } {
             "cacheControl" => up.cache = "max-age=$value"
             "metadata" => up.meta = value
             "contentType" => up.mime = value
+            "contentEncoding" => up.encoding = value
             _ => {}
         }
     }

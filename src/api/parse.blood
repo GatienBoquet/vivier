@@ -177,7 +177,7 @@ pub fn parse_query(raw: str, name: str, is_call: bool) -> Query fails { Refusal 
         let .Ok(p) = try std.text.split_once(pair, "=") else { continue }
         let (key, value) = (decode(p.before)?, decode(p.after)?)
         match key {
-            "select" => parse_select(value, mut q.root)?
+            "select" => if q.root.fields.is_empty() && q.root.children.is_empty() { parse_select(value, mut q.root)? }
             "columns" => q.columns = value
             "on_conflict" => q.on_conflict = value
             _ => rest.push((key, value))

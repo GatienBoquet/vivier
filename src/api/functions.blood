@@ -52,14 +52,17 @@ priv fn distance(a: str, b: str) -> u64 {
     last[b.len()]
 }
 
-/// The name most like `name`, when at least `percent` of it is the same.
+priv fn letters(name: str) -> str { std.text.ascii_lower_str(name).replace("(", "").replace(")", "").replace(",", "") }
+
+/// The name most like `name`, when at least `percent` of it is the same. Signs do not count.
 pub fn nearest(name: str, others: Vec<str>, percent: u64) -> Option<str> {
     let best: Option<str> = .None
     let score = percent
     for o in others {
-        let size = std.num.max(name.len(), o.len())
+        let (a, b) = (letters(name), letters(o))
+        let size = std.num.max(a.len(), b.len())
         if size == 0 { continue }
-        let same = 100 - 100 * distance(name, o) / size
+        let same = 100 - 100 * distance(a, b) / size
         if same > score || (same == score && best.is_none()) { score = same; best = .Some(o.clone()) }
     }
     best
