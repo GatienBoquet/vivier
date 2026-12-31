@@ -28,7 +28,7 @@ priv fn record(s: Store, who: Caller, e: Entry, move old: str, only_try: bool) -
     // Another upload may write the same object first: look again, and replace what is there now.
     loop {
         if !old.is_empty() && !e.replace { fail duplicate() }
-        let meta = "$5::jsonb || jsonb_build_object('lastModified', to_char(now() at time zone 'utc', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'))"
+        let meta = "$5::jsonb || jsonb_build_object('lastModified', ${moment("now()")})"
         let values: Vec<str> = [e.bucket.clone(), e.name.clone(), e.version.clone(), e.owner.clone(), e.meta.clone(), e.own.clone()]
         // No `returning` on insert: a policy may allow writing without reading.
         let stmts: Vec<Stmt> = if old.is_empty() {
@@ -128,7 +128,7 @@ priv fn copy(s: Store, who: Caller, req: http.Request, body: str) -> http.Respon
     let entry = Entry { bucket: t.to_bucket.clone(), name: t.to_name.clone(), version: version.clone(), owner: owner_of(who), meta: r[1].clone(), own, replace: (req.header("x-upsert") ?? "") == "true" }
     let id = record(s, who, entry, current_version(s, t.to_bucket, t.to_name)?, false)?
     let shown = run(s.admins, [stmt("
-        select (jsonb_build_object('Id', id, 'Key', bucket_id || '/' || name) || to_jsonb(o) - 'path_tokens' || jsonb_build_object('owner', coalesce(owner::text, ''), 'owner_id', coalesce(owner_id, '')))::text from storage.objects o where id = $1::uuid", [id])])?
+        select (jsonb_build_object('Id', id, 'Key', bucket_id || '/' || name) || to_jsonb(o) - 'path_tokens' || ${moments()} || jsonb_build_object('owner', coalesce(owner::text, ''), 'owner_id', coalesce(owner_id, '')))::text from storage.objects o where id = $1::uuid", [id])])?
     if shown.is_empty() { fail no_object() }
     reply(200, shown[0][0].clone())
 }

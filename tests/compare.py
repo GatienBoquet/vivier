@@ -138,11 +138,17 @@ def accounts(r):
     r.ask('others are out of reach', 'PATCH', '/rest/v1/todos?id=eq.4', {'done': False}, token=token, prefer='return=representation')
     r.ask('change metadata', 'PUT', A + 'user', {'data': {'name': 'new'}}, token)
     r.ask('same password', 'PUT', A + 'user', password, token)
+    other = r.api.login(email)['access_token']
+    r.ask('new password', 'PUT', A + 'user', {'password': PASSWORD + '!'}, token)
+    r.ask('session that changed it', 'GET', A + 'user', token=token)
+    r.ask('other session after a new password', 'GET', A + 'user', token=other)
+    email = address('forgetful')
+    r.api.send('POST', A + 'admin/users', {'email': email, 'password': PASSWORD, 'email_confirm': True}, key=SECRET)
 
     verifier, site = 'v' * 50, 'http://localhost:3000/new-password'
     time.sleep(1.1)
     r.ask('forgotten password', 'POST', A + 'recover?redirect_to=' + site, {'email': email, 'code_challenge': challenge(verifier), 'code_challenge_method': 's256'})
-    link = A + f'verify?type=recovery&redirect_to={site}&token=' + token_in(r.api.mail(email, 2))
+    link = A + f'verify?type=recovery&redirect_to={site}&token=' + token_in(r.api.mail(email))
     status, _, headers = r.api.send('GET', link)
     code = urllib.parse.parse_qs(urllib.parse.urlparse(headers['location']).query)['code'][0]
     r.note('open a link with PKCE', [status, headers['location'].split('?')[0]])
@@ -167,6 +173,28 @@ def accounts(r):
     r.ask('user after signing out', 'GET', A + 'user', token=token)
 
 
+def visitors(r):
+    A = '/auth/v1/'
+    session = r.ask('sign in without an account', 'POST', A + 'signup', {'data': {'theme': 'dark'}})
+    token = session['access_token']
+    r.note('claims without an account', claims(token))
+    r.ask('own row without an account', 'POST', '/rest/v1/todos', {'title': 'mine'}, token=token, prefer='return=representation')
+    r.ask('password without an address', 'PUT', A + 'user', {'password': PASSWORD}, token)
+    r.ask('reauthenticate without an address', 'GET', A + 'reauthenticate', token=token)
+    email = address('visitor')
+    r.ask('give an address', 'PUT', A + 'user', {'email': email}, token)
+    r.ask('confirm it', 'POST', A + 'verify', {'type': 'email_change', 'token_hash': token_in(r.api.mail(email))})
+    r.ask('then a password', 'PUT', A + 'user', {'password': PASSWORD}, token)
+    r.ask('and sign in with them', 'POST', A + 'token?grant_type=password', {'email': email, 'password': PASSWORD})
+    r.ask('sign in with a wallet', 'POST', A + 'token?grant_type=web3', {'chain': 'solana', 'message': 'x', 'signature': 'y'})
+    r.ask('sign in with SSO', 'POST', A + 'sso', {'domain': 'example.com'})
+    r.ask('link an identity', 'GET', A + 'user/identities/authorize?provider=google', token=token)
+    r.ask('code for a bad number', 'POST', A + 'verify', {'phone': 'x', 'type': 'sms', 'token': '123456'})
+    r.ask('code for an unknown number', 'POST', A + 'verify', {'phone': '+33612345678', 'type': 'sms', 'token': '123456'})
+    for bad in ('a@b..c', 'xx:;x@x.x', '@b.c', 'a b@c.d', 'a@-b.c'):
+        r.ask('address ' + bad, 'POST', A + 'signup', {'email': bad, 'password': PASSWORD})
+
+
 def administrators(r):
     A = '/auth/v1/admin/'
     email = address('admin')
@@ -178,12 +206,17 @@ def administrators(r):
     r.ask('admin reads nobody', 'GET', f'{A}users/{uuid.uuid4()}', key=SECRET)
     r.ask('admin lists', 'GET', A + 'users?page=1&per_page=2', key=SECRET)
     r.ask('admin changes', 'PUT', U, {'user_metadata': {'c': 3}, 'app_metadata': {'role': 'x'}}, key=SECRET)
+    token = r.api.login(email)['access_token']
+    r.ask('admin changes the password', 'PUT', U, {'password': PASSWORD}, key=SECRET)
+    r.ask('session after that', 'GET', '/auth/v1/user', token=token)
     r.ask('admin bans', 'PUT', U, {'ban_duration': '24h'}, key=SECRET)
     r.ask('sign in while banned', 'POST', '/auth/v1/token?grant_type=password', {'email': email, 'password': PASSWORD})
     r.ask('admin lifts the ban', 'PUT', U, {'ban_duration': 'none'}, key=SECRET)
     for kind, to in (('magiclink', email), ('recovery', email), ('invite', address('invited')), ('signup', address('new')), ('magiclink', address('new')), ('invite', email)):
         body = {'type': kind, 'email': to, 'password': PASSWORD, 'redirect_to': 'http://localhost:3000/in'}
         r.ask(f"link: {kind} for {'a known' if to == email else 'a new'} address", 'POST', A + 'generate_link', body, key=SECRET)
+    for kind in ('email_change_new', 'email_change_current', 'nonsense'):
+        r.ask('link: ' + kind, 'POST', A + 'generate_link', {'type': kind, 'email': email, 'new_email': address('changed')}, key=SECRET)
     to = address('invited')
     r.ask('invite', 'POST', '/auth/v1/invite', {'email': to, 'data': {'x': 1}}, key=SECRET)
     r.ask('admin deletes', 'DELETE', U, {}, key=SECRET)
@@ -326,7 +359,7 @@ def normal(x, key=''):
         return 'new id'
     if not isinstance(x, str):
         return x
-    for pattern, mark in ((r'\d{4}-\d\d-\d\d[T ][\d:.]+(Z|\+00:00)?', 'DATE'), (r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}', 'UUID'), (r'-[0-9a-f]{12}@', '-X@'),
+    for pattern, mark in ((r'\d{4}-\d\d-\d\dT[\d:]+\.\d{3}Z', 'JS DATE'), (r'\d{4}-\d\d-\d\d[T ][\d:.]+(Z|\+00:00)?', 'DATE'), (r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}', 'UUID'), (r'-[0-9a-f]{12}@', '-X@'),
                           (r'(pkce_)?[0-9a-f]{56}', 'HASH'), (r'\b\d{6}\b', 'CODE'), (r'127\.0\.0\.1:\d+', 'HOST'), (r'(token|refresh_token|expires_at)=[^&#]*', r'\1=*'),
                           (r'^Failing row contains.*', 'Failing row')):
         x = re.sub(pattern, mark, x)
@@ -360,7 +393,7 @@ def diff(real, ours):
 if __name__ == '__main__':
     if len(sys.argv) == 5 and sys.argv[1] == 'record':
         recorder = Recorder(Api(*sys.argv[2:4]))
-        for part in (tables, accounts, administrators, second_factors, files, buckets):
+        for part in (tables, accounts, visitors, administrators, second_factors, files, buckets):
             part(recorder)
         json.dump(recorder.answers, open(sys.argv[4], 'w'))
     elif len(sys.argv) == 4 and sys.argv[1] == 'diff':

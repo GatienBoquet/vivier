@@ -76,7 +76,11 @@ def auth_settings(api):
         html = fetch(url) if url else f'<h2>{subject}</h2><p><a href="{{{{ .ConfirmationURL }}}}">{word}</a></p><p>{{{{ .Token }}}}</p>'
         return {'subject': get('MAILER_SUBJECTS_' + name.upper(), subject), 'html': html}
 
+    on = lambda pattern: any(re.fullmatch('GOTRUE_' + pattern, name) and value == 'true' for name, value in auth.items())
+    others = {'linking': 'SECURITY_MANUAL_LINKING_ENABLED', 'providers': r'EXTERNAL_(?!EMAIL|PHONE|ANONYMOUS|WEB3)\w+_ENABLED', 'sso': 'SAML_ENABLED', 'web3': r'EXTERNAL_WEB3_\w+_ENABLED'}
+
     return {
+        'anonymous': on('EXTERNAL_ANONYMOUS_USERS_ENABLED'), 'off': [name for name, pattern in others.items() if not on(pattern)],
         'site_url': get('SITE_URL'), 'redirects': [u for u in get('URI_ALLOW_LIST').split(',') if u],
         'autoconfirm': get('MAILER_AUTOCONFIRM') == 'true', 'secure_email_change': get('MAILER_SECURE_EMAIL_CHANGE_ENABLED') == 'true',
         'otp_length': int(get('MAILER_OTP_LENGTH', 6)), 'otp_seconds': int(get('MAILER_OTP_EXP', 3600)), 'mail_wait_ms': milliseconds(get('SMTP_MAX_FREQUENCY', '1s')),

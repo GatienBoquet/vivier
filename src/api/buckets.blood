@@ -2,8 +2,8 @@
 namespace vivier.api
 
 /// The start of the JSON of a bucket.
-priv const BUCKET: str = "json_build_object('id', id, 'name', name, 'owner', coalesce(owner_id, owner::text, ''), 'public', public,
-  'file_size_limit', file_size_limit, 'allowed_mime_types', allowed_mime_types, 'created_at', created_at, 'updated_at', updated_at, 'versioning_status', versioning_status"
+priv fn shown() -> str { "json_build_object('id', id, 'name', name, 'owner', coalesce(owner_id, owner::text, ''), 'public', public,
+  'file_size_limit', file_size_limit, 'allowed_mime_types', allowed_mime_types, 'created_at', ${moment("created_at")}, 'updated_at', ${moment("updated_at")}, 'versioning_status', versioning_status" }
 
 priv fn said(what: str) -> http.Response { reply(200, "{\"message\":\"$what\"}") }
 
@@ -37,12 +37,12 @@ priv fn buckets(s: Store, who: Caller, req: http.Request, path: str, body: str) 
             let (column, way) = (asked(req, "sortColumn") ?? "", asked(req, "sortOrder") ?? "asc")
             let order = if ["id", "name", "created_at", "updated_at"].any({ c => c == column }) { "order by $column ${if way == "desc" { "desc" } else { "asc" }}" } else { "" }
             let rows = run(s.users, [become(who, true), stmt("
-                select coalesce(json_agg(b), '[]')::text from (select $BUCKET, 'type', type) b from storage.buckets where position(lower($1) in lower(name)) > 0 $order
+                select coalesce(json_agg(b), '[]')::text from (select ${shown()}, 'type', type) b from storage.buckets where position(lower($1) in lower(name)) > 0 $order
                  limit nullif($2, '')::bigint offset $3::bigint) _", [asked(req, "search") ?? "", asked(req, "limit") ?? "", asked(req, "offset") ?? "0"])])?
             reply(200, rows[0][0].clone())
         }
         .Get => {
-            let rows = run(s.users, [become(who, true), stmt("select $BUCKET)::text from storage.buckets where id = $1", [path.clone()])])?
+            let rows = run(s.users, [become(who, true), stmt("select ${shown()})::text from storage.buckets where id = $1", [path.clone()])])?
             if rows.is_empty() { fail no_bucket() }
             reply(200, rows[0][0].clone())
         }

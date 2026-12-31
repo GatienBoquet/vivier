@@ -31,7 +31,7 @@ priv const USER_JSON: str = "(jsonb_strip_nulls(jsonb_build_object(
     'confirmation_sent_at', u.confirmation_sent_at, 'recovery_sent_at', u.recovery_sent_at,
     'new_email', nullif(u.email_change, ''), 'email_change_sent_at', u.email_change_sent_at,
     'last_sign_in_at', u.last_sign_in_at, 'banned_until', u.banned_until))
-  || jsonb_build_object('id', u.id, 'aud', u.aud, 'role', u.role, 'email', u.email, 'phone', coalesce(u.phone, ''),
+  || jsonb_build_object('id', u.id, 'aud', u.aud, 'role', u.role, 'email', coalesce(u.email, ''), 'phone', coalesce(u.phone, ''),
     'app_metadata', u.raw_app_meta_data, 'user_metadata', u.raw_user_meta_data,
     'identities', (select coalesce(jsonb_agg(jsonb_build_object('identity_id', i.id, 'id', i.provider_id,
         'user_id', i.user_id, 'identity_data', i.identity_data, 'provider', i.provider,
@@ -66,6 +66,17 @@ priv fn create(email: str, data: str, app: str, confirmed: bool, invited: bool, 
           select set_config('vivier.uid', id::text, true) from u", [email.clone(), data.clone(), app.clone(), "$confirmed", "$invited", "$copy"])
 }
 
+/// Creates an account without an address or a password.
+priv fn create_anonymous(data: str) -> Stmt {
+    stmt("with u as (
+            insert into auth.users(instance_id, id, aud, role, raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+                confirmation_token, recovery_token, email_change_token_new, email_change, is_anonymous)
+            values ('00000000-0000-0000-0000-000000000000', gen_random_uuid(), 'authenticated', 'authenticated', '{}', $1::jsonb, now(), now(), '', '', '', '', true)
+            returning id
+          )
+          select set_config('vivier.uid', id::text, true) from u", [data.clone()])
+}
+
 /// Marks the address of the account as confirmed.
 priv fn confirm() -> Stmt {
     stmt("with u as (
@@ -85,13 +96,30 @@ priv fn update(data: str, app: str) -> Stmt {
            where id = $UID", [data.clone(), app.clone()])
 }
 
-/// Replaces the address by the one waiting in `email_change`.
+/// What follows a new password: links and codes sent before stop working, and every session ends but `kept`.
+priv fn distrust(kept: str) -> Vec<Stmt> {
+    [
+        stmt("update auth.users set confirmation_token = '', confirmation_sent_at = null, recovery_token = '', recovery_sent_at = null,
+                     email_change_token_current = '', email_change_token_new = '', email_change_sent_at = null,
+                     reauthentication_token = '', reauthentication_sent_at = null where id = $UID", []),
+        stmt("delete from auth.one_time_tokens where user_id = $UID", []),
+        stmt("delete from auth.sessions where user_id = $UID and id::text <> $1", [kept.clone()]),
+    ]
+}
+
+/// Replaces the address by the one waiting in `email_change`. An anonymous account becomes an ordinary one.
 priv fn finish_change() -> Stmt {
     stmt("with u as (
             update auth.users set email = email_change, email_change = '', email_change_token_new = '',
                    email_change_token_current = '', email_change_confirm_status = 0,
-                   email_confirmed_at = coalesce(email_confirmed_at, now()), updated_at = now()
+                   email_confirmed_at = coalesce(email_confirmed_at, now()), updated_at = now(), is_anonymous = false,
+                   raw_app_meta_data = raw_app_meta_data || case when is_anonymous then '{\"provider\":\"email\",\"providers\":[\"email\"]}' else '{}' end::jsonb,
+                   raw_user_meta_data = raw_user_meta_data || case when is_anonymous then '{\"email_verified\":true}' else '{}' end::jsonb
              where id = $UID and email_change <> '' returning id, email
+          ), n as (
+            insert into auth.identities(provider_id, user_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+            select id::text, id, jsonb_build_object('sub', id, 'email', email, 'email_verified', true, 'phone_verified', false), 'email', now(), now(), now()
+              from u where not exists (select 1 from auth.identities where user_id = u.id)
           ), t as (
             delete from auth.one_time_tokens where user_id in (select id from u)
                and token_type in ('email_change_token_new', 'email_change_token_current')
@@ -196,7 +224,7 @@ priv fn refresh(token: str) -> Vec<Stmt> {
 /// when a [[must]] fails, the answer is `missing`.
 priv fn session(pool: sql.pg.Pool, move stmts: Vec<Stmt>, issuer: str, missing: Refusal) -> str needs { Wire } fails { Refusal, pg.Error } {
     stmts.push(stmt("
-        select jsonb_build_object('iss', $1::text, 'sub', u.id, 'aud', u.aud, 'exp', e.t + 3600, 'iat', e.t, 'email', u.email,
+        select jsonb_build_object('iss', $1::text, 'sub', u.id, 'aud', u.aud, 'exp', e.t + 3600, 'iat', e.t, 'email', coalesce(u.email, ''),
                  'phone', coalesce(u.phone, ''), 'app_metadata', u.raw_app_meta_data, 'user_metadata', u.raw_user_meta_data,
                  'role', u.role, 'aal', s.aal, 'session_id', s.id, 'is_anonymous', u.is_anonymous,
                  'amr', (select jsonb_agg(jsonb_build_object('method', a.authentication_method,
