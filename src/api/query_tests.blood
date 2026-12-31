@@ -1,23 +1,45 @@
 namespace vivier.api
 
-test "column lists are quoted" {
-    assert columns("\"t\"", "a,b:c,d::text", [])? == "\"t\".\"a\" as \"a\", \"t\".\"c\" as \"b\", (\"t\".\"d\")::\"text\" as \"d\""
+/// The SQL that reads `t` as `query` asks, when it has no related tables.
+priv fn sql_of(query: str) -> Stmt fails { Refusal } {
+    let q = parse_query(query, "t", false)?
+    q.root.place = "\"t\""
+    q.root.link.source = "\"t\""
+    let s = stmt("", [])
+    add_read(mut s, q.root)?
+    s
+}
+
+test "column lists are quoted, and types are not" {
+    assert sql_of("select=a,b:c,d::int")?.text == "select \"t\".\"a\" as \"a\", \"t\".\"c\" as \"b\", cast(\"t\".\"d\" as int) as \"d\" from \"t\""
+    assert (try sql_of("select=a::int);drop")).is_err()
 }
 
 test "a hostile value is bound, never spliced" {
-    let s = read_sql("t", parse_query("title=eq.x%27%3Bdrop%20table%20t%3B--")?, false)?
+    let s = sql_of("title=eq.x%27%3Bdrop%20table%20t%3B--")?
     assert !s.text.contains("drop")
     assert s.params[0] == pg.Param.text("x';drop table t;--")
 }
 
 test "a hostile column name stays one identifier" {
-    let s = stmt("", [])
-    add_filter(mut s, "\"t\"", "a\" or true--", "eq.1")?
-    assert s.text == "\"t\".\"a\"\" or true--\" = $$1"
+    assert sql_of("a%22%20or%20true--=eq.1")?.text.ends_with(" where \"t\".\"a\"\" or true--\" = $$1")
 }
 
 test "commas inside quotes and parentheses do not split" {
-    assert split_top("a,\"b,c\",d(e,f)") == ["a", "\"b,c\"", "d(e,f)"]
+    assert split_top("a,\"b,c\",d(e,f),{g,h}") == ["a", "\"b,c\"", "d(e,f)", "{g,h}"]
+}
+
+test "related tables are read as a tree, with their own settings" {
+    let refused = try parse_query("select=id&users.name=eq.x", "t", false)
+    assert refused.is_err()
+    let r = parse_query("select=id,who:users!inner(name,...teams(title))&who.name=eq.x&who.teams.limit=2", "t", false)?
+    let who = r.root.children[0]
+    assert who.name == "users" && who.alias == "who" && who.inner && who.filters == [("name", "eq.x")]
+    assert who.children[0].spread && who.children[0].limit == .Some(2)
+}
+
+test "aggregates group by the other columns" {
+    assert sql_of("select=a,b.sum()")?.text == "select \"t\".\"a\" as \"a\", sum(\"t\".\"b\") as \"sum\" from \"t\" group by \"t\".\"a\""
 }
 
 test "inserted rows must share their columns" {
@@ -27,19 +49,26 @@ test "inserted rows must share their columns" {
 }
 
 test "a logic tree keeps its grouping and binds its values" {
-    let s = stmt("", [])
-    add_logic(mut s, "\"t\"", "or(a.is.null,and(b.gt.\"1,2\",not.or(c.eq.3,d.eq.4)))")?
-    assert s.text == "(\"t\".\"a\" is null or (\"t\".\"b\" > $$1 and not (\"t\".\"c\" = $$2 or \"t\".\"d\" = $$3)))"
+    let s = sql_of("or=(a.is.null,and(b.gt.%221,2%22,not.or(c.eq.3,d.eq.4)))")?
+    assert s.text.ends_with(" where (\"t\".\"a\" is null or (\"t\".\"b\" > $$1 and not (\"t\".\"c\" = $$2 or \"t\".\"d\" = $$3)))")
     assert s.params[0] == pg.Param.text("1,2")
 }
 
-test "a filter written in place keeps its value quoted" {
+test "a write without a filter has no condition, so that safeupdate refuses it" {
     let s = stmt("", [])
-    add_filter(mut s, "\"t\"", "a", "eq.x' or $1--")?
-    assert inline(s)? == "\"t\".\"a\" = 'x'' or $1--'"
+    add_write(mut s, Node { name: "t", link: Relation { source: "t" } }, Write { method: .Delete, body: "", columns: [], conflict: .Fail, keys: [], defaults: "", returns: false })?
+    assert !s.text.contains("where")
 }
 
-test "a write without a filter has no condition, so that safeupdate refuses it" {
-    let s = write_sql(.Delete, "t", Query {}, "", Shape { rows: false, one: false, conflict: .Fail })?
-    assert !s.text.contains("where")
+test "a function takes its required arguments, and no others" {
+    let f = Function { is_set: false, is_row: false, is_void: false, only_reads: true, table: "", params: [
+        Param { name: "a", type: "integer", read_as: "integer", required: true, variadic: false },
+        Param { name: "b", type: "integer", read_as: "integer", required: false, variadic: false },
+    ] }
+    assert accepts(f, ["a"]) && accepts(f, ["b", "a"]) && !accepts(f, ["b"]) && !accepts(f, ["a", "c"])
+}
+
+test "the nearest name is suggested, when one is near" {
+    assert nearest("get_usr", ["other", "get_user"], 75) == .Some("get_user")
+    assert nearest("get_usr", ["other"], 75).is_none()
 }

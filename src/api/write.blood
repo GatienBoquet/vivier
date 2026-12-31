@@ -1,0 +1,126 @@
+/// Inserts, updates and deletes as SQL. Postgres reads the JSON of the body.
+namespace vivier.api
+
+/// What an upsert does with rows that exist.
+@derive(Copy)
+pub enum Conflict { Fail, Merge, Ignore }
+
+priv fn bad_body() -> Refusal { rest_error(400, "PGRST102", "Empty or invalid json") }
+
+/// The column names shared by every object of a JSON array.
+pub fn body_columns(rows: str) -> Vec<str> fails { Refusal } {
+    let first: Option<Vec<str>> = .None
+    try {
+        let doc = std.json.Cursor.new(std.bytes.of_str(rows))
+        while doc.next_elem()? is .Some(item) {
+            let row = item
+            let keys: Vec<str> = []
+            while row.next_field()? is .Some(f) { keys.push(f.key_str()?) }
+            keys.sort()
+            if first is .Some(f) { if f != keys { fail rest_error(400, "PGRST102", "All object keys must match") } }
+            else { first = .Some(keys) }
+        }
+    } catch {
+        std.json.Bad { .. } => fail bad_body()
+        Refusal { status, body } => fail Refusal { status, body }
+    }
+    first ?? []
+}
+
+/// Adds the columns of a condition or of an order to `out`.
+priv fn add_used(mut out: Vec<str>, key: str, value: str) {
+    if joiner_of(key).is_empty() { out.push(steps_of(key).0.clone()); return }
+    let list = value.trim()
+    if list.len() < 2 { return }
+    for raw in split_top(list[1..list.len() - 1]) {
+        let item = raw.trim()
+        let head = if cut(item, "(") is .Some(p) { p.0.clone() } else { "" }
+        if !joiner_of(head).is_empty() { add_used(mut out, head, item[head.len()..item.len()]) }
+        else if cut(item, ".") is .Some(p) { add_used(mut out, p.0, "") }
+    }
+}
+
+/// The columns that `n` needs from the write or the function that it reads, as SQL. A table's own functions can
+/// be read like columns, but only here: what comes out is no longer a row of the table.
+pub fn needed(n: Node, from: str, filtered: bool) -> str fails { Refusal } {
+    let used: Vec<str> = [steps_of(f.column).0.clone() for f in n.fields]
+    if filtered {
+        for f in n.filters { add_used(mut used, f.0, f.1) }
+        for item in split_top(n.order) { if !item.trim().is_empty() && !item.contains("(") { add_used(mut used, if cut(item, ".") is .Some(p) { p.0.clone() } else { item.clone() }, "") } }
+    }
+    let out: Vec<str> = []
+    for u in used { if u == "*" { return "$from.*" }; out.push("$from.${ident(u)?}") }
+    for c in n.children { for name in c.link.needs { if name == "*" { return "$from.*" }; out.push("$from.$name") } }
+    out.sort()
+    out.dedup()
+    if out.is_empty() { "1" } else { std.text.join(out, ", ") }
+}
+
+/// The default values of the columns named in $3, for rows that leave them out.
+priv const FIND_DEFAULTS: str = "
+select coalesce(string_agg(format('%L, %s', a.attname, coalesce(pg_get_expr(d.adbin, d.adrelid),
+         format('nextval(%L)', pg_get_serial_sequence(format('%I.%I', $1::text, $2::text), a.attname)))), ', '), '')
+  from pg_attribute a left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+ where a.attrelid = format('%I.%I', $1::text, $2::text)::regclass and a.attname = any($3) and a.attgenerated = '' and (d.oid is not null or a.attidentity <> '')"
+
+/// The primary key of a table, as a list of quoted names.
+priv const PRIMARY_KEY: str = "
+select coalesce(string_agg('\"' || a.attname || '\"', ','), '')
+  from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = any(i.indkey)
+ where i.indisprimary and i.indrelid = to_regclass(format('%I.%I', $1::text, $2::text))"
+
+/// Counts inserted rows in a setting of the transaction, so that an upsert can tell whether it added any.
+priv fn tally(step: str, not: str) -> str {
+    "set_config('pgrst.inserted', (coalesce(nullif(current_setting('pgrst.inserted', true), '')::int, 0) $step)::text, true) <> '$not'"
+}
+
+/// What a write needs besides its query.
+pub struct Write { method: http.Method, body: str, columns: Vec<str>, conflict: Conflict, keys: Vec<str>, defaults: str, returns: bool }
+
+/// The body as a list, which it may already be.
+priv fn listed(body: str) -> str { if body.trim().starts_with("[") { body.clone() } else { "[$body]" } }
+
+/// Adds the rows of the body as rows of the table: Postgres converts every value to the type of its column.
+priv fn add_rows(mut s: Stmt, target: str, w: Write) {
+    s.text.push("json_populate_recordset(null::$target, ")
+    if !w.defaults.is_empty() { s.text.push("(select json_agg(jsonb_build_object(${w.defaults}) || value) from jsonb_array_elements(") }
+    s.bind(listed(w.body))
+    s.text.push(if w.defaults.is_empty() { "::json) pgrst_body" } else { "::jsonb))) pgrst_body" })
+}
+
+/// The names of the columns that a write sets.
+pub fn written_columns(q: Query, body: str) -> Vec<str> fails { Refusal } {
+    if !q.columns.is_empty() { return [unquote(c.trim()) for c in split_top(q.columns)] }
+    body_columns(listed(body))?
+}
+
+/// Adds the write to the table of `n`, with the conditions of `n`.
+pub fn add_write(mut s: Stmt, n: Node, w: Write) fails { Refusal } {
+    let target = n.link.source
+    let cols: Vec<str> = []
+    for c in w.columns { cols.push(ident(c)?) }
+    let list = std.text.join(cols, ", ")
+    let back = if w.returns { needed(n, target, false)? } else { "1" }
+    if w.method is .Delete { s.text.push("delete from $target") }
+    else if w.method is .Patch {
+        if cols.is_empty() { s.text.push("select $back from $target where false"); return }
+        s.text.push("update $target set ${std.text.join(["$c = pgrst_body.$c" for c in cols], ", ")} from ")
+        add_rows(mut s, target, w)
+    } else if cols.is_empty() {
+        // Every row holds only defaults.
+        s.text.push("insert into $target select from json_array_elements(")
+        s.bind(listed(w.body))
+        s.text.push("::json)")
+    } else {
+        s.text.push("insert into $target ($list) select $list from ")
+        add_rows(mut s, target, w)
+        if w.conflict is .Merge { s.text.push(" where ${tally("+ 1", "0")}") }
+        if !(w.conflict is .Fail) && !w.keys.is_empty() {
+            let act = if w.conflict is .Merge { "update set ${std.text.join(["$c = excluded.$c" for c in cols], ", ")} where ${tally("- 1", "-1")}" } else { "nothing" }
+            s.text.push(" on conflict (${std.text.join(w.keys, ", ")}) do $act")
+        }
+    }
+    if !(w.method is .Post) { add_where(mut s, n, false)? }
+    // Without `returning <columns>` a caller needs no select policy, as with PostgREST.
+    s.text.push(" returning $back")
+}

@@ -32,3 +32,8 @@ priv fn become(who: Caller, read_only: bool) -> Stmt {
                  set_config('transaction_read_only',$3,true), set_config('storage.allow_delete_query','true',true)",
         [who.role.clone(), who.claims.clone(), if read_only { "on" } else { "off" }])
 }
+
+/// Looks for names in `schema` first, then in those of `path`.
+priv fn enter(schema: str, path: str) -> Stmt {
+    stmt("select set_config('search_path', quote_ident($1) || ',' || $2, true)", [schema.clone(), path.clone()])
+}

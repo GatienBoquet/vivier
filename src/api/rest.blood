@@ -1,132 +1,334 @@
-/// The REST service: tables and functions of the `public` schema, under row-level security. Postgres writes
+/// The REST service: tables and functions of the project's schemas, under row-level security. Postgres writes
 /// the JSON.
 namespace vivier.api
 
-priv const JSON: str = "application/json; charset=utf-8"
-priv const ONE_OBJECT: str = "application/vnd.pgrst.object+json; charset=utf-8"
+/// The settings of the REST service. The project's configuration sets the first three, and its migrations the
+/// others, as settings of the role `authenticator`.
+pub struct ApiSettings { schemas: Vec<str>, max_rows: u64, search_path: str, aggregates: bool = false, plans: bool = false, may_take_back: bool = false }
+
+/// What PostgREST would read from the database when it starts.
+priv fn api_settings(pool: sql.pg.Pool, set: Settings) -> ApiSettings needs { Wire } {
+    let api = ApiSettings { schemas: set.schemas.clone(), max_rows: set.max_rows, search_path: set.search_path.clone() }
+    let rows = run(pool, [stmt("select split_part(s, '=', 1), substr(s, strpos(s, '=') + 1) from pg_db_role_setting, unnest(setconfig) s where setrole = 'authenticator'::regrole and s like 'pgrst.%'", [])]) catch { _ => [] }
+    for row in rows {
+        let value = row[1].clone()
+        match row[0] {
+            "pgrst.db_schemas" => api.schemas = [s.trim() for s in value.split(",")]
+            "pgrst.db_max_rows" => api.max_rows = number(value, api.max_rows)
+            "pgrst.db_aggregates_enabled" => api.aggregates = value == "true"
+            "pgrst.db_plan_enabled" => api.plans = value == "true"
+            "pgrst.db_tx_end" => api.may_take_back = value.ends_with("-allow-override")
+            _ => {}
+        }
+    }
+    api
+}
+
+/// What a request prefers, from its `Prefer` header.
+priv struct Wishes { count: str, returns: bool, conflict: Conflict, defaults: bool, take_back: bool, most: Option<u64> }
+
+/// The form of the answer: `rows`, `one` (an object), `csv`, `geojson` or `plan`, and its content type.
+priv struct Form { name: str, type: str, strip: bool = false, explain: str = "" }
+
+/// What a query reads from, when it is not a table: how the result of a function is shown.
+priv enum Result { Rows, Row, Value, Values }
 
 priv fn bad_token() -> Refusal { rest_error(401, "PGRST301", "JWT cryptographic operation failed") }
 
-priv fn not_one(details: str) -> Refusal {
-    Refusal { status: 406, body: "{\"code\":\"PGRST116\",\"details\":$details,\"hint\":null,\"message\":\"Cannot coerce the result to a single JSON object\"}" }
+priv fn not_one(shown: u64) -> Refusal {
+    explained(406, "PGRST116", "Cannot coerce the result to a single JSON object", json_str("The result contains $shown rows"), "null")
 }
 
-/// Whether the caller wants an object rather than a list, as `.single()` does.
-priv fn wants_one(req: http.Request) -> bool { (req.header("accept") ?? "").contains("vnd.pgrst.object") }
+priv fn too_many(shown: u64) -> Refusal {
+    explained(400, "PGRST124", "Query result exceeds max-affected preference constraint", json_str("The query affects $shown rows"), "null")
+}
+
+priv fn wishes(req: http.Request) -> Wishes {
+    let w = Wishes { count: "", returns: false, conflict: .Fail, defaults: false, take_back: false, most: .None }
+    let strict = false
+    for raw in (req.header("prefer") ?? "").split(",") {
+        let one = raw.trim()
+        match one {
+            "return=representation" => w.returns = true
+            "resolution=merge-duplicates" => w.conflict = .Merge
+            "resolution=ignore-duplicates" => w.conflict = .Ignore
+            "missing=default" => w.defaults = true
+            "tx=rollback" => w.take_back = true
+            "handling=strict" => strict = true
+            "count=exact" | "count=planned" | "count=estimated" => w.count = one["count=".len()..one.len()].clone()
+            _ => if (try std.text.strip_prefix(one, "max-affected=")) is .Ok(n) { w.most = .Some(std.num.parse_u64(n) catch { _ => continue }) }
+        }
+    }
+    if !strict { w.most = .None }
+    w
+}
+
+priv fn form(req: http.Request, set: ApiSettings) -> Form fails { Refusal } {
+    let accept = req.header("accept") ?? ""
+    let strip = accept.contains("nulls=stripped")
+    let tail = if strip { ";nulls=stripped; charset=utf-8" } else { "; charset=utf-8" }
+    if accept.contains("vnd.pgrst.plan") {
+        if !set.plans { fail rest_error(406, "PGRST107", "None of these media types are available: $accept") }
+        let options = if (try std.text.split_once(accept, "options=")) is .Ok(p) { p.after.split(";")[0].clone() } else { "" }
+        let as_json = accept.contains("plan+json")
+        let explain = if as_json { "format json" } else { "format text" }
+        for o in options.split("|") { match o.trim() { "analyze" | "verbose" | "settings" | "buffers" | "wal" => explain.push(", ${o.trim()}"), _ => {} } }
+        return Form { name: "plan", type: "application/vnd.pgrst.plan+${if as_json { "json" } else { "text" }}; for=\"application/json\"; charset=utf-8", explain }
+    }
+    if accept.contains("vnd.pgrst.object") { return Form { name: "one", type: "application/vnd.pgrst.object+json$tail", strip } }
+    if accept.contains("text/csv") { return Form { name: "csv", type: "text/csv; charset=utf-8" } }
+    if accept.contains("application/geo+json") { return Form { name: "geojson", type: "application/geo+json; charset=utf-8" } }
+    Form { name: "rows", type: if strip { "application/vnd.pgrst.array+json$tail" } else { "application/json; charset=utf-8" }, strip }
+}
 
 priv fn query_of(req: http.Request) -> str fails { Refusal } {
     std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail bad_query("the query is not UTF-8") }
 }
 
-/// The rows shown, as `Content-Range` writes them.
-priv fn range(offset: u64, shown: u64) -> str { if shown == 0 { "*" } else { "$offset-${offset + shown - 1}" } }
-
-/// Answers with the rows of `list`, a JSON array, or with its only one.
-priv fn send_rows(status: u16, list: str, one: bool, content_range: str) -> http.Response {
-    http.Response.text(status, if one { list[1..list.len() - 1].clone() } else { list.clone() })
-        .with_content_type(if one { ONE_OBJECT } else { JSON })
-        .with_header("Content-Range", content_range)
+/// The schema a request is about.
+priv fn schema_of(req: http.Request, set: ApiSettings) -> str fails { Refusal } {
+    let is_read = req.method() is .Get || req.method() is .Head
+    let schema = req.header(if is_read { "accept-profile" } else { "content-profile" }) ?? set.schemas[0].clone()
+    if !set.schemas.contains(schema) {
+        fail explained(406, "PGRST106", "Invalid schema: $schema", "null", json_str("Only the following schemas are exposed: ${std.text.join(set.schemas, ", ")}"))
+    }
+    schema
 }
 
-/// The primary key of a table, as a list of quoted names.
-priv const PRIMARY_KEY: str = "
-select coalesce(string_agg('\"' || a.attname || '\"', ','), '')
-  from pg_index i join pg_class c on c.oid = i.indrelid
-  join pg_attribute a on a.attrelid = c.oid and a.attnum = any(i.indkey)
- where i.indisprimary and c.relname = $1 and c.relnamespace = 'public'::regnamespace"
+priv const FIND_TABLE: str = "
+select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = $1 and c.relname = $2 and c.relkind in ('r', 'v', 'm', 'f', 'p')"
+
+/// The aggregates of `n` need the project's permission.
+priv fn check_calls(n: Node, set: ApiSettings) fails { Refusal } {
+    if !set.aggregates && n.fields.any({ f => !f.call.is_empty() }) { fail rest_error(400, "PGRST123", "Use of aggregate functions is not allowed") }
+    for c in n.children { check_calls(c, set)? }
+}
+
+/// Adds the end of every statement. Its single row holds the answer, the number of rows, their total, how many were
+/// inserted, and nothing: `guard` is an SQL condition that cancels the transaction, saying how many rows there were.
+priv fn add_answer(mut s: Stmt, f: Form, kind: Result, silent: bool, total: str, guard: str) {
+    let row = if kind is .Value || kind is .Values { "pgrst_t.pgrst_scalar" } else { "pgrst_t" }
+    let list = if f.strip { "json_strip_nulls(json_agg($row))" } else { "json_agg($row)" }
+    let answer = if silent { "''" } else if f.name == "csv" {
+        "(select coalesce(string_agg(k, ','), '') from (select json_object_keys(r)::text k from (select row_to_json(h) r from pgrst_t h limit 1) _) _) || e'\\n' || coalesce(string_agg(substring(pgrst_t::text, 2, length(pgrst_t::text) - 2), e'\\n'), '')"
+    } else if f.name == "geojson" {
+        "json_build_object('type', 'FeatureCollection', 'features', coalesce(json_agg(ST_AsGeoJSON(pgrst_t)::json), '[]'))::text"
+    } else if f.name == "one" || kind is .Row || kind is .Value { "coalesce($list->0, 'null')::text" } else { "coalesce($list, '[]')::text" }
+    let check = if guard.is_empty() { "null" } else { "case when $guard then ('vivier rows ' || count(*))::int end" }
+    s.text.push(" select $answer, count(*)::text, $total, nullif(current_setting('pgrst.inserted', true), ''), $check::text from pgrst_t")
+}
+
+/// How many rows made a guard cancel the transaction, if one did.
+priv fn guarded(e: pg.Error) -> Option<u64> {
+    let .Server(s) = e else { return .None }
+    let .Ok(p) = try std.text.split_once(s.message, "vivier rows ") else { return .None }
+    .Some(number(p.after.replace("\"", ""), 0))
+}
+
+/// Counts the rows that `n` matches, as asked, before its statement `s` runs: how Postgres estimates it, if
+/// needed. Returns the SQL of the total.
+priv fn add_total(mut s: Stmt, mut before: Vec<Stmt>, n: Node, count: str, max_rows: u64) -> str fails { Refusal } {
+    if count.is_empty() { return "null" }
+    if count != "exact" {
+        let plan = stmt("explain (format json) ", [])
+        add_matching(mut plan, n)?
+        before.push(plan)
+        if count == "planned" { return "null" }
+    }
+    s.text.push(", pgrst_c as (")
+    add_matching(mut s, n)?
+    if count == "estimated" { s.text.push(" limit ${max_rows + 1}") }
+    s.text.push(")")
+    "(select count(*)::text from pgrst_c)"
+}
+
+/// The number of rows that a plan expects.
+priv fn planned(plan: str) -> u64 {
+    let .Ok(p) = try std.text.split_once(plan, "\"Plan Rows\": ") else { return 0 }
+    number(p.after.split(",")[0].trim(), 0)
+}
+
+/// The end of a request: runs its statement, and answers.
+priv struct Work { who: Caller, schema: str, f: Form, w: Wishes, set: ApiSettings, only_reads: bool, table: str, columns: Vec<str> = [] }
+
+/// Runs `s` after `before`; returns the single row of [[add_answer]], with the total worked out.
+priv fn finish(pool: sql.pg.Pool, work: Work, move before: Vec<Stmt>, move s: Stmt) -> Vec<str> needs { Wire } fails { Refusal } {
+    let stmts: Vec<Stmt> = [become(work.who, work.only_reads)]
+    if work.schema != work.set.schemas[0] { stmts.push(enter(work.schema, work.set.search_path)) }
+    let estimated = !before.is_empty()
+    stmts.append_move(move before)
+    if !work.f.explain.is_empty() { s.text = "explain (${work.f.explain}) ${s.text}" }
+    let at = stmts.len()
+    stmts.push(s)
+    let all = run_all(pool, stmts, work.w.take_back && work.set.may_take_back) catch {
+        e => {
+            if guarded(e) is .Some(n) { fail if work.f.name == "one" { not_one(n) } else { too_many(n) } }
+            if e is .Server(s) {
+                // Postgres names the unknown column in one of two ways, for an insert and for an update.
+                let unknown: Option<str> = if s.code == "42703" { work.columns.find({ c => s.message.contains("\"$c\" of relation") || s.message.contains(" pgrst_body.$c ") }) } else { .None }
+                if unknown is .Some(c) { fail rest_error(400, "PGRST204", "Could not find the '$c' column of '${work.table}' in the schema cache") }
+            }
+            fail database_error(e, "${work.schema}.${work.table}", work.who.role == "anon")
+        }
+    }
+    if !work.f.explain.is_empty() { return [std.text.join([line[0].clone() for line in all[at]], "\n"), "1", "", "", ""] }
+    let row = all[at][0].clone()
+    if estimated {
+        let plan = planned(std.text.join([line[0].clone() for line in all[at - 1]], "\n"))
+        let seen = number(row[2], 0)
+        row[2] = if work.w.count == "planned" { "$plan" } else if seen > work.set.max_rows { "${std.num.max(plan, seen)}" } else { "$seen" }
+    }
+    row
+}
+
+/// The rows shown, as `Content-Range` writes them.
+priv fn range(offset: u64, shown: u64, total: str) -> str {
+    "${if shown == 0 { "*" } else { "$offset-${offset + shown - 1}" }}/${if total.is_empty() { "*" } else { total }}"
+}
+
+/// Answers a read with the rows that were found.
+priv fn show(head: bool, f: Form, row: Vec<str>, offset: u64) -> http.Response fails { Refusal } {
+    let shown = number(row[1], 0)
+    let total = number(row[2], 0)
+    if !row[2].is_empty() && offset > total {
+        fail explained(416, "PGRST103", "Requested range not satisfiable", json_str("An offset of $offset was requested, but there are only $total rows."), "null")
+    }
+    let status: u16 = if !row[2].is_empty() && shown < total { 206 } else { 200 }
+    let r = if head { http.Response.empty(status) } else { http.Response.text(status, row[0].clone()) }
+    r.with_content_type(f.type).with_header("Content-Range", range(offset, shown, row[2]))
+}
+
+/// One value about a table, which `values` name after its schema.
+priv fn look_up(pool: sql.pg.Pool, sql: str, values: Vec<str>) -> str needs { Wire } fails { Refusal } {
+    let rows = run(pool, [stmt(sql, values)]) catch { e => fail database_error(e, "${values[0]}.${values[1]}", false) }
+    rows[0][0].clone()
+}
 
 /// Answers one table request.
-priv fn rest(pool: sql.pg.Pool, known: Relations, req: http.Request, table: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
+priv fn rest(pool: sql.pg.Pool, known: Known, req: http.Request, table: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
     let .Some(who) = caller(req, now) else { fail bad_token() }
     let method = req.method()
     let is_read = method is .Get || method is .Head
     if !is_read && !(method is .Post) && !(method is .Patch) && !(method is .Delete) { fail unsupported("this method") }
-    if (req.header("accept-profile") ?? req.header("content-profile") ?? "public") != "public" { fail unsupported("schemas other than public") }
-    let q = parse_query(query_of(req)?)?
-    resolve(pool, known, table, mut q)?
-    let prefer = req.header("prefer") ?? ""
-    let one = wants_one(req)
-    let count = is_read && prefer.contains("count=")
-    let rows = is_read || prefer.contains("return=representation")
+    let schema = schema_of(req, known.api)?
+    let q = parse_query(query_of(req)?, table, false)?
+    check_calls(q.root, known.api)?
+    let source = "${ident(schema)?}.${ident(table)?}"
+    q.root.link = Relation { table: table.clone(), source: source.clone() }
+    let w = wishes(req)
+    let f = form(req, known.api)?
+    let work = Work { who, schema: schema.clone(), f: f.clone(), w: w.clone(), set: known.api.clone(), only_reads: is_read, table: table.clone() }
 
-    let statement = if is_read { read_sql(table, q, count)? } else {
-        let conflict: Conflict = if prefer.contains("resolution=merge-duplicates") { .Merge } else if prefer.contains("resolution=ignore-duplicates") { .Ignore } else { .Fail }
-        if !(conflict is .Fail) && q.on_conflict.is_empty() {
-            q.on_conflict = (run(pool, [stmt(PRIMARY_KEY, [table.clone()])]) catch { e => fail database_error(e, table, false) })[0][0].clone()
-        }
-        write_sql(method, table, q, body, Shape { rows, one, conflict })?
+    if is_read {
+        q.root.place = source
+        resolve(pool, known, schema, mut q.root, 1)?
+        limit_rows(mut q.root, known.api.max_rows)
+        let s = stmt("with pgrst_t as (", [])
+        add_read(mut s, q.root)?
+        s.text.push(")")
+        let before: Vec<Stmt> = []
+        let total = add_total(mut s, mut before, q.root, w.count, known.api.max_rows)?
+        add_answer(mut s, f, .Rows, false, total, "")
+        let row = finish(pool, work, before, s)?
+        if f.name == "one" && row[1] != "1" { fail not_one(number(row[1], 0)) }
+        return show(method is .Head, f, row, q.root.offset)?
     }
-    let got = run(pool, [become(who, is_read), statement]) catch {
-        e => { if one && lost(e) { fail not_one("null") }; fail database_error(e, table, who.role == "anon") }
-    }
-    let shown = number(got[0][1], 0)
-    if one && shown != 1 { fail not_one("\"The result contains $shown rows\"") }
-    let total = if count { got[0][2].clone() } else { "*" }
-    let content_range = "${range(q.offset, if is_read || method is .Patch { shown } else { 0 })}/$total"
-    if !rows { return http.Response.empty(if method is .Post { 201 } else { 204 }).with_header("Content-Range", content_range) }
-    let status: u16 = if method is .Post { 201 } else if count && "$shown" != total { 206 } else { 200 }
-    if method is .Head { return http.Response.empty(status).with_content_type(if one { ONE_OBJECT } else { JSON }).with_header("Content-Range", content_range) }
-    send_rows(status, got[0][0], one, content_range)
+
+    // The write itself knows the table by its name, and what reads its result by an alias.
+    let returns = w.returns
+    let writes = q.root.clone()
+    writes.place = source.clone()
+    q.root.place = ident(table)?
+    q.root.link.source = "pgrst_source"
+    q.root.filters = []
+    if returns { resolve(pool, known, schema, mut q.root, 1)? }
+    writes.children = q.root.children.clone()
+    let columns = if method is .Delete { [] } else { written_columns(q, body)? }
+    let defaults = if w.defaults && !columns.is_empty() { look_up(pool, FIND_DEFAULTS, [schema.clone(), table.clone(), pg.encode_text_array([.Some(c.clone()) for c in columns])])? } else { "" }
+    let on_conflict = if w.conflict is .Fail { "" } else if q.on_conflict.is_empty() { look_up(pool, PRIMARY_KEY, [schema.clone(), table.clone()])? } else { q.on_conflict.clone() }
+    let keys: Vec<str> = if on_conflict.is_empty() { [] } else { names(on_conflict)? }
+
+    let s = stmt("with pgrst_source as (", [])
+    add_write(mut s, writes, Write { method, body: body.clone(), columns: columns.clone(), conflict: w.conflict, keys, defaults, returns })?
+    s.text.push("), pgrst_t as (")
+    if returns { add_read(mut s, q.root)? } else { s.text.push("select 1 from pgrst_source") }
+    s.text.push(")")
+    let guard = if f.name == "one" && returns { "count(*) <> 1" } else if w.most is .Some(m) && !(method is .Post) { "count(*) > $m" } else { "" }
+    add_answer(mut s, f, .Rows, !returns, if w.count.is_empty() { "null" } else { "count(*)::text" }, guard)
+    work.columns = columns
+    let row = finish(pool, work, [], s)?
+    if f.name == "plan" { return http.Response.text(200, row[0].clone()).with_content_type(f.type) }
+    let shown = number(row[1], 0)
+    let status: u16 = if method is .Post { if w.conflict is .Merge && number(row[3], 1) == 0 { 200 } else { 201 } } else if returns { 200 } else { 204 }
+    let content_range = range(0, if method is .Patch { shown } else { 0 }, row[2])
+    if !returns { return http.Response.empty(status).with_header("Content-Range", content_range) }
+    http.Response.text(status, row[0].clone()).with_content_type(f.type).with_header("Content-Range", content_range)
 }
 
-// The function called $1 that takes the arguments named in $2: whether it returns a set, rows or nothing,
-// the types of the given arguments, and how to pass them.
-priv const FIND_FUNCTION: str = "
-with f as (
-  select p.oid, u.name, u.type
-    from pg_proc p, unnest(coalesce(p.proallargtypes, p.proargtypes::oid[]), p.proargnames,
-                           coalesce(p.proargmodes, array_fill('i'::\"char\", array[p.pronargs]))) u(type, name, mode)
-   where p.pronamespace = 'public'::regnamespace and p.proname = $1 and u.mode in ('i', 'b', 'v') and u.name = any($2)
-)
-select p.proretset::text, (t.typtype = 'c' or p.prorettype = 'record'::regtype)::text, (p.prorettype = 'void'::regtype)::text,
-       coalesce((select string_agg(quote_ident(name) || ' ' || format_type(type, null), ', ') from f where f.oid = p.oid), ''),
-       coalesce((select string_agg(quote_ident(name) || ' => _a.' || quote_ident(name), ', ') from f where f.oid = p.oid), '')
-  from pg_proc p join pg_type t on t.oid = p.prorettype
- where p.pronamespace = 'public'::regnamespace and p.proname = $1
-   and (select count(*) from f where f.oid = p.oid) = cardinality($2::text[])
-   and cardinality($2::text[]) >= p.pronargs - p.pronargdefaults
- order by p.pronargs limit 1"
-
-/// Calls a function.
-priv fn call(pool: sql.pg.Pool, req: http.Request, name: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
+/// Calls a function: with POST its arguments are the body, and with GET they are in the query string.
+priv fn call(pool: sql.pg.Pool, known: Known, req: http.Request, name: str, body: str, now: i64) -> http.Response needs { Wire } fails { Refusal } {
     let .Some(who) = caller(req, now) else { fail bad_token() }
-    if !(req.method() is .Post) { fail unsupported("calling a function with this method") }
-    let anon = who.role == "anon"
-    let doc = if body.trim().is_empty() { "{}" } else { body.clone() }
-    let given = body_columns("[$doc]")?
-    let found = run(pool, [stmt(FIND_FUNCTION, [name.clone(), pg.encode_text_array([.Some(g.clone()) for g in given])])]) catch { e => fail database_error(e, "", anon) }
-    if found.is_empty() {
-        let shown = if given.is_empty() { " without parameters" } else { "(${std.text.join(given, ", ")})" }
-        fail rest_error(404, "PGRST202", "Could not find the function public.$name$shown in the schema cache")
-    }
-    let (is_set, is_row, is_void) = (found[0][0] == "true", found[0][1] == "true", found[0][2] == "true")
-    let f = ident(name)?
-    let q = parse_query(query_of(req)?)?
+    let method = req.method()
+    let is_read = method is .Get || method is .Head
+    if !is_read && !(method is .Post) { fail rest_error(405, "PGRST101", "Cannot use the ${method.name()} method on RPC") }
+    let schema = schema_of(req, known.api)?
+    let q = parse_query(query_of(req)?, name, is_read)?
+    check_calls(q.root, known.api)?
+    let w = wishes(req)
+    let f = form(req, known.api)?
 
-    // `_a` holds the arguments, read from the body with their types, and `r` what the function returns.
-    let s = stmt("with ", [])
-    let source = "\"public\".$f(${found[0][4]}) r"
-    if !given.is_empty() {
-        s.text.push("_a as (select * from json_to_record(")
+    let type = req.header("content-type") ?? "application/json"
+    let is_json = !["text/plain", "text/xml", "application/octet-stream"].any({ t => type.starts_with(t) })
+    let whole: Vec<str> = if is_read { [] } else if is_json { ["json", "jsonb"] } else if type.starts_with("text/plain") { ["text"] } else { ["xml"] }
+    let doc = if is_json && body.trim().is_empty() { "{}" } else { body.clone() }
+    let given: Vec<str> = []
+    if is_read { for a in q.arguments { if !given.contains(a.0) { given.push(a.0.clone()) } } }
+    else if is_json && q.columns.is_empty() { given = body_columns(listed(doc))? }
+    else if is_json { given = written_columns(q, doc)? }
+    let chosen = choose(pool, schema, name, given, whole) catch { Refusal { status, body } => fail Refusal { status, body }, e => fail database_error(e, "$schema.$name", false) }
+    let kind: Result = if chosen.is_row { if chosen.is_set { .Rows } else { .Row } } else if chosen.is_set { .Values } else { .Value }
+    if w.most.is_some() && !chosen.is_set { fail rest_error(400, "PGRST128", "Function must return SETOF or TABLE when max-affected preference is used with handling=strict") }
+
+    q.root.link = Relation { table: if chosen.is_row { chosen.table.clone() } else { name.clone() }, source: "pgrst_source" }
+    q.root.place = ident(q.root.link.table)?
+    resolve(pool, known, schema, mut q.root, 1)?
+    limit_rows(mut q.root, known.api.max_rows)
+
+    let s = stmt("with pgrst_source as (select ", [])
+    s.text.push(if chosen.is_row { needed(q.root, "pgrst_call", true)? } else { "pgrst_call.pgrst_scalar" })
+    s.text.push(" from ")
+    let used: Vec<Param> = [p.clone() for p in chosen.params if given.contains(p.name)]
+    let by_name = chosen.params.len() != 1 || !chosen.params[0].name.is_empty()
+    if by_name && !is_read && !used.is_empty() {
+        let types: Vec<str> = []
+        for p in used { types.push("${ident(p.name)?} ${p.read_as}") }
+        s.text.push("json_to_record(")
         s.bind(doc)
-        s.text.push("::json) as _(${found[0][3]})), ")
-        source = "_a, lateral $source"
+        s.text.push("::json${if doc.trim().starts_with("[") { "->0" } else { "" }}) pgrst_body(${std.text.join(types, ", ")}), ")
     }
-    if is_row {
-        s.text.push("$f as (select r.* from $source), q as (select ${columns(f, q.select, [])?} from $f")
-        add_where(mut s, f, q)?
-        add_page(mut s, f, q)?
-        s.text.push(") select ${if is_set { "coalesce(json_agg(q), '[]')" } else { "(json_agg(q)->0)" }}::text, count(*)::text from q")
+    s.text.push(if chosen.is_row { "lateral " } else { "lateral (select " })
+    s.text.push("${ident(schema)?}.${ident(name)?}(")
+    if !by_name {
+        if !given.is_empty() || !is_read { s.bind(doc); s.text.push("::${chosen.params[0].type}") }
     } else {
-        s.text.push("q as (select r from $source) select ${if is_set { "coalesce(json_agg(r), '[]')" } else if is_void { "min(r::text)" } else { "(json_agg(r)->0)" }}::text, count(*)::text from q")
+        for i in 0..used.len() {
+            let p = used[i]
+            let key = ident(p.name)?
+            s.text.push("${if i > 0 { ", " } else { "" }}${if p.variadic { "variadic " } else { "" }}$key := ")
+            if !is_read { s.text.push("pgrst_body.$key"); continue }
+            let values: Vec<Option<str>> = [.Some(a.1.clone()) for a in q.arguments if a.0 == p.name]
+            s.bind(if p.variadic { pg.encode_text_array(values) } else { values[values.len() - 1].clone() ?? "" })
+            s.text.push("::${p.read_as}")
+        }
     }
-    let got = run(pool, [become(who, false), s]) catch { e => fail database_error(e, "", anon) }
-    let shown = number(got[0][1], 0)
-    let content_range = "${range(q.offset, shown)}/*"
-    if is_void { return http.Response.no_content().with_header("Content-Range", content_range) }
-    let one = wants_one(req)
-    if one && is_set && shown != 1 { fail not_one("\"The result contains $shown rows\"") }
-    let text = if got[0][0].is_empty() { "null" } else { got[0][0].clone() }
-    if one && !is_set { return http.Response.text(200, text).with_content_type(ONE_OBJECT).with_header("Content-Range", content_range) }
-    send_rows(200, text, one, content_range)
+    s.text.push(if chosen.is_row { ") pgrst_call), pgrst_t as (" } else { ") as pgrst_scalar) pgrst_call), pgrst_t as (" })
+    add_read(mut s, q.root)?
+    s.text.push(")")
+    let before: Vec<Stmt> = []
+    let total = add_total(mut s, mut before, q.root, if w.count.is_empty() { "" } else { "exact" }, known.api.max_rows)?
+    add_answer(mut s, f, kind, false, total, if w.most is .Some(m) { "count(*) > $m" } else { "" })
+    let row = finish(pool, Work { who, schema, f: f.clone(), w, set: known.api.clone(), only_reads: is_read || chosen.only_reads, table: name.clone() }, before, s)?
+    if chosen.is_void { return http.Response.no_content().with_header("Content-Range", range(q.root.offset, number(row[1], 0), row[2])) }
+    if f.name == "one" && chosen.is_set && row[1] != "1" { fail not_one(number(row[1], 0)) }
+    show(method is .Head, f, row, q.root.offset)?
 }

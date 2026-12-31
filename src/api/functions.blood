@@ -1,0 +1,96 @@
+/// Choosing the database function that a call means, by the names of its arguments.
+namespace vivier.api
+
+/// A parameter: its name, its type, the type to read it as, and whether it must be given.
+pub struct Param { name: str, type: str, read_as: str, required: bool, variadic: bool }
+
+/// A function: what it returns, whether it only reads, and its parameters.
+pub struct Function { is_set: bool, is_row: bool, is_void: bool, only_reads: bool, table: str, params: Vec<Param> }
+
+// The functions called $2 in the schema $1, or all of them when it is empty. Parameters are separated by \u{3}, and their parts by \u{4}.
+priv const FIND_FUNCTIONS: str = "
+select p.proretset::text, (t.typtype = 'c' or coalesce(p.proargmodes::text[] && '{t,b,o}', false))::text, (p.prorettype = 'void'::regtype)::text,
+       (p.provolatile <> 'v')::text, coalesce(c.relname, t.typname)::text, coalesce(a.list, ''), p.proname::text
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_type r on r.oid = p.prorettype
+  join pg_type t on t.oid = case when r.typbasetype = 0 then r.oid else r.typbasetype end left join pg_class c on c.oid = t.typrelid,
+  lateral (select string_agg(concat_ws(chr(4), coalesce(name, ''), type::regtype,
+                    case type when 'bit'::regtype then 'bit varying' when 'character'::regtype then 'character varying' else type::regtype::text end,
+                    idx <= p.pronargs - p.pronargdefaults, coalesce(mode = 'v', false)), chr(3) order by idx),
+                  count(*) - count(nullif(name, '')), min(type::regtype::text)
+             from unnest(p.proargnames, p.proargtypes, p.proargmodes) with ordinality _(name, type, mode, idx) where type is not null) a(list, unnamed, first)
+ where n.nspname = $1 and (p.proname = $2 or $2 = '') and p.prokind = 'f' and r.typname <> 'trigger'
+   and (a.unnamed = 0 or a.unnamed = 1 and p.pronargs = 1 and a.first in ('bytea', 'json', 'jsonb', 'text', 'xml'))
+ order by p.pronargs, a.list"
+
+priv fn read_function(row: Vec<str>) -> Function {
+    let params: Vec<Param> = []
+    if !row[5].is_empty() {
+        for one in row[5].split("\u{3}") {
+            let p = one.split("\u{4}")
+            params.push(Param { name: p[0].clone(), type: p[1].clone(), read_as: p[2].clone(), required: p[3] == "t", variadic: p[4] == "t" })
+        }
+    }
+    Function { is_set: row[0] == "true", is_row: row[1] == "true", is_void: row[2] == "true", only_reads: row[3] == "true", table: row[4].clone(), params }
+}
+
+/// Whether a function can be called with the arguments named `given`.
+pub fn accepts(f: Function, given: Vec<str>) -> bool {
+    !given.any({ g => !f.params.any({ p => p.name == g }) }) && !f.params.any({ p => p.required && !given.contains(p.name) })
+}
+
+/// How many letters must change to turn `a` into `b`.
+priv fn distance(a: str, b: str) -> u64 {
+    let last: Vec<u64> = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let next: Vec<u64> = [i + 1]
+        for j in 0..b.len() {
+            let change = last[j] + if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            next.push(std.num.min(change, std.num.min(last[j + 1], next[j]) + 1))
+        }
+        last = next
+    }
+    last[b.len()]
+}
+
+/// The name most like `name`, when at least `percent` of it is the same.
+pub fn nearest(name: str, others: Vec<str>, percent: u64) -> Option<str> {
+    let best: Option<str> = .None
+    let score = percent
+    for o in others {
+        let size = std.num.max(name.len(), o.len())
+        if size == 0 { continue }
+        let same = 100 - 100 * distance(name, o) / size
+        if same > score || (same == score && best.is_none()) { score = same; best = .Some(o.clone()) }
+    }
+    best
+}
+
+/// Chooses the function `schema.name` for the arguments `given`. `whole` lists the types of a single unnamed
+/// parameter that could take the whole body.
+priv fn choose(pool: sql.pg.Pool, schema: str, name: str, given: Vec<str>, whole: Vec<str>) -> Function needs { Wire } fails { Refusal, pg.Error } {
+    let all: Vec<Function> = [read_function(row) for row in run(pool, [stmt(FIND_FUNCTIONS, [schema.clone(), name.clone()])])?]
+    let fit: Vec<Function> = [f.clone() for f in all if accepts(f, given)]
+    if fit.is_empty() { fit = [f.clone() for f in all if f.params.len() == 1 && f.params[0].name.is_empty() && whole.contains(f.params[0].type)] }
+    if fit.len() == 1 { return fit[0].clone() }
+    if fit.len() > 1 {
+        let ways: Vec<str> = []
+        for f in fit { ways.push("$schema.$name(${std.text.join(["${p.name} => ${p.type}" for p in f.params], ", ")})") }
+        fail explained(300, "PGRST203", "Could not choose the best candidate function between: ${std.text.join(ways, ", ")}", "null",
+            json_str("Try renaming the parameters or the function itself in the database so function overloading can be resolved"))
+    }
+    let list = std.text.join(given, ", ")
+    let shown = if given.is_empty() { " without parameters" } else { "($list)" }
+    let long = if given.is_empty() { " without parameters" } else { " with parameter${if given.len() > 1 { "s" } else { "" }} $list" }
+    let or_whole = if whole.contains("json") { " or with a single unnamed json/jsonb parameter" } else { "" }
+    let hint: Option<str> = if all.is_empty() {
+        let others = [row[6].clone() for row in run(pool, [stmt(FIND_FUNCTIONS, [schema.clone(), ""])])?]
+        nearest(name, others, 75)
+    } else {
+        let others: Vec<str> = []
+        for f in all { let names = [p.name.clone() for p in f.params]; names.sort(); others.push("(${std.text.join(names, ", ")})") }
+        if nearest("($list)", others, 33) is .Some(n) { .Some("$name$n") } else { .None }
+    }
+    fail explained(404, "PGRST202", "Could not find the function $schema.$name$shown in the schema cache",
+        json_str("Searched for the function $schema.$name$long$or_whole, but no matches were found in the schema cache."),
+        if hint is .Some(h) { json_str("Perhaps you meant to call the function $schema.$h") } else { "null" })
+}

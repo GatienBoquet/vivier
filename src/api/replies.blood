@@ -7,9 +7,14 @@ pub struct Refusal { status: u16, body: str }
 priv fn json_str(s: str) -> str { std.json.encode(s) }
 
 /// A refusal in PostgREST's shape.
-priv fn rest_error(status: u16, code: str, message: str) -> Refusal {
-    Refusal { status, body: "{\"code\":${json_str(code)},\"details\":null,\"hint\":null,\"message\":${json_str(message)}}" }
+priv fn rest_error(status: u16, code: str, message: str) -> Refusal { explained(status, code, message, "null", "null") }
+
+/// A refusal in PostgREST's shape, with its details and hint as JSON.
+priv fn explained(status: u16, code: str, message: str, details: str, hint: str) -> Refusal {
+    Refusal { status, body: "{\"code\":${json_str(code)},\"details\":$details,\"hint\":$hint,\"message\":${json_str(message)}}" }
 }
+
+priv fn no_table(name: str) -> Refusal { rest_error(404, "PGRST205", "Could not find the table '$name' in the schema cache") }
 
 /// A refusal in the Auth service's shape.
 priv fn auth_error(status: u16, code: str, message: str) -> Refusal {
@@ -35,15 +40,15 @@ priv fn message_of(e: pg.Error) -> str { if e is .Server(s) { s.message.clone() 
 
 priv fn or_null(text: str) -> str { if text.is_empty() { "null" } else { json_str(text) } }
 
-/// Turns a database failure into PostgREST's answer.
+/// Turns a database failure into PostgREST's answer. `table` is the name of the table with its schema.
 priv fn database_error(e: pg.Error, table: str, anon: bool) -> Refusal {
     let .Server(s) = e else { return rest_error(503, "PGRST001", "Database client error") }
-    if s.code == "42P01" { return rest_error(404, "PGRST205", "Could not find the table 'public.$table' in the schema cache") }
+    if s.code == "42P01" { return no_table(table) }
     let status: u16 = match s.code {
         "42501" => if anon { 401 } else { 403 }
         "23503" | "23505" => 409
         "25006" => 405
         _ => if s.code.starts_with("53") || s.code.starts_with("08") { 503 } else if s.code.starts_with("XX") { 500 } else { 400 }
     }
-    Refusal { status, body: "{\"code\":${json_str(s.code)},\"details\":${or_null(s.detail)},\"hint\":${or_null(s.hint)},\"message\":${json_str(s.message)}}" }
+    explained(status, s.code, s.message, or_null(s.detail), or_null(s.hint))
 }

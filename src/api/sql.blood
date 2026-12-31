@@ -27,17 +27,25 @@ priv fn lost(e: pg.Error) -> bool { if e is .Server(s) { s.code == "22012" } els
 
 /// Runs statements in one round trip and one transaction; returns the last one's rows, with NULL as "".
 fn run(pool: sql.pg.Pool, move stmts: Vec<Stmt>) -> Vec<Vec<str>> needs { Wire } fails { pg.Error } {
+    let all = run_all(pool, move stmts, false)?
+    all[all.len() - 1].clone()
+}
+
+/// Like [[run]], but returns the rows of every statement, and can take back what they did.
+fn run_all(pool: sql.pg.Pool, move stmts: Vec<Stmt>, take_back: bool) -> Vec<Vec<Vec<str>>> needs { Wire } fails { pg.Error } {
+    // A failure cancels the transaction, and this one can only be the last statement's.
+    if take_back { stmts.push(stmt("select 1/(count(*) - count(*)) from pg_class", [])) }
     let lease = pool.acquire() catch { _ => fail pg.Error.Closed }
     let p = pg.Pipeline.new()
     for s in stmts { p.add_query_stmt(s.text, s.params.clone(), std.hash.fnv1a(std.bytes.of_str(s.text)), .Auto) }
     let got = try lease.conn.run_pipeline(move p)
     // A connection that failed in the middle of an answer cannot be trusted with the next request.
     if got is .Err(_) { pool.discard(move lease) } else { pool.release(move lease) }
-    let out: Vec<Vec<str>> = []
+    let out: Vec<Vec<Vec<str>>> = []
     for r in (move got)? {
         match r {
-            .Error(e) => fail pg.Error.Server(e.clone())
-            .Query(q) => out = [[cell(row, i) for i in 0..row.len()] for row in q.rows]
+            .Error(e) => { if take_back && out.len() == stmts.len() - 1 { break }; fail pg.Error.Server(e.clone()) }
+            .Query(q) => out.push([[cell(row, i) for i in 0..row.len()] for row in q.rows])
             _ => {}
         }
     }
