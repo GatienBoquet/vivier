@@ -132,4 +132,4 @@ Also good to know:
 `tests/compare.py` asks both APIs the same 153 questions. 141 answers are identical; the 12 others are listed in the
 script with the reason, and any other difference fails the test.
 
-Vivier is not affiliated with Supabase.
+[MIT](LICENSE). Vivier is not affiliated with Supabase.
