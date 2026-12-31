@@ -14,32 +14,31 @@ Supabase project, within the limits [listed below](#what-is-not-rewritten).
 
 ## Results
 
-The [demo project](demo/supabase) on Linux with 2 cores, shared with the program that sends the requests. Medians:
+The [demo project](demo/supabase) on an 8-core Debian server, which also runs the program that sends the requests:
 
 | | Supabase | Vivier | |
 |---|---:|---:|---:|
-| New project, from the reserve | 3,927 ms | 2.1 ms | 1899x |
-| New project, cloned on demand | 3,927 ms | 140 ms | 28x |
-| New project, first account, sign-in and read | 5,044 ms | 162 ms | 31x |
-| Memory per project | 214 MiB | 52 MiB | 4.1x |
-| Rows under row-level security, one at a time | 2.03 ms | 0.41 ms | 4.9x |
-| Embedded table, one at a time | 2.04 ms | 0.62 ms | 3.3x |
-| Function call, one at a time | 1.72 ms | 0.82 ms | 2.1x |
-| Current user, one at a time | 2.81 ms | 0.51 ms | 5.5x |
-| Password sign-in, one at a time | 74.50 ms | 59.82 ms | 1.2x |
-| Rows under row-level security, 16 connections | 742/s | 5,876/s | 7.9x |
-| Embedded table, 16 connections | 713/s | 4,087/s | 5.7x |
-| Function call, 16 connections | 759/s | 2,774/s | 3.7x |
-| Current user, 16 connections | 448/s | 4,286/s | 9.6x |
-| Password sign-in, 16 connections | 25/s | 33/s | 1.3x |
+| New project, from the reserve | 4,394 ms | 1.4 ms | 3189x |
+| New project, cloned on demand | 4,394 ms | 204 ms | 21x |
+| New project, first account, sign-in and read | 5,446 ms | 125 ms | 44x |
+| Memory per project | 218 MiB | 54 MiB | 4.1x |
+| Rows under row-level security, one at a time | 1.96 ms | 0.52 ms | 3.8x |
+| Embedded table, one at a time | 2.25 ms | 0.65 ms | 3.4x |
+| Function call, one at a time | 1.97 ms | 0.92 ms | 2.2x |
+| Current user, one at a time | 2.43 ms | 0.58 ms | 4.2x |
+| Password sign-in, one at a time | 57.64 ms | 44.41 ms | 1.3x |
+| Rows under row-level security, 16 connections | 1,211/s | 13,420/s | 11x |
+| Embedded table, 16 connections | 1,146/s | 12,017/s | 10x |
+| Function call, 16 connections | 1,214/s | 9,345/s | 7.7x |
+| Current user, 16 connections | 752/s | 11,505/s | 15x |
+| Password sign-in, 16 connections | 34/s | 164/s | 4.8x |
 
-On a 12-core laptop under WSL2, with an earlier version and a one-table project, starting took 5.0 s with Supabase, 0.23 s
-on demand and 1.6 ms from the reserve.
+With only 2 cores, the third line is 31x and the gains with 16 connections go from 1.3x to 9.6x.
 
 Two remarks:
 
 - The first line is large because the work was done in advance. What an agent feels is the third line.
-- Passwords gain little: hashing one is slow on purpose, in both.
+- One password sign-in gains little: hashing is slow on purpose, in both. Vivier hashes several at once, on all cores.
 
 ## What it makes possible
 
