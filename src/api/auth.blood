@@ -34,7 +34,7 @@ priv struct Fields {
     kind: str, code: str, hash: str, refresh: str, create: bool,
     pkce_code: str, verifier: str, challenge: str, challenge_method: str,
     factor_type: str, factor_name: str, factor_issuer: str, challenge_id: str,
-    confirm: bool, ban: str,
+    confirm: bool, ban: str, new_email: str,
 }
 
 /// The JSON of an object field, or an empty object.
@@ -60,16 +60,22 @@ priv fn read_fields(body: str) -> Fields fails { Refusal } {
             refresh: text_in(c, "refresh_token")?, create: c.bool_or("create_user", true)?,
             pkce_code: text_in(c, "auth_code")?, verifier: text_in(c, "code_verifier")?, challenge: text_in(c, "code_challenge")?, challenge_method: text_in(c, "code_challenge_method")?,
             factor_type: text_in(c, "factor_type")?, factor_name: text_in(c, "friendly_name")?, factor_issuer: text_in(c, "issuer")?, challenge_id: text_in(c, "challenge_id")?,
-            confirm: c.bool_or("email_confirm", false)?, ban: text_in(c, "ban_duration")?,
+            confirm: c.bool_or("email_confirm", false)?, ban: text_in(c, "ban_duration")?, new_email: text_in(c, "new_email")?,
         }
     } catch { std.json.Bad { .. } => fail auth_error(400, "bad_json", "Could not parse request body as JSON") }
 }
 
+/// What may stand before the at sign, besides letters and digits.
+priv const EMAIL_SIGNS: [u8] = b".!#$%&'*+/=?^_`{|}~-"
+
 /// Refuses an address that could not be one, or could forge a mail header.
 priv fn check_email(e: str) fails { Refusal } {
-    let ok = e.len() > 2 && e.len() < 255 && e.contains("@") && !e.starts_with("@") && !e.ends_with("@")
-    if !ok || std.bytes.of_str(e).any({ c => c <= ' ' || c == '<' || c == '>' || c == '"' || c == 127 }) {
-        fail auth_error(400, "validation_failed", "Unable to validate email address: invalid format")
+    let bad = auth_error(400, "validation_failed", "Unable to validate email address: invalid format")
+    let at = std.text.split_once(e, "@") catch { NotFound => fail bad }
+    let is_letter: fn(u8) -> bool = { c => c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+    if at.before.is_empty() || e.len() > 255 || std.bytes.of_str(at.before).any({ c => !is_letter(c) && std.bytes.find(EMAIL_SIGNS, 0, EMAIL_SIGNS.len(), [c]) == EMAIL_SIGNS.len() }) { fail bad }
+    for label in at.after.split(".") {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") || std.bytes.of_str(label).any({ c => !is_letter(c) && c != '-' }) { fail bad }
     }
 }
 
@@ -106,10 +112,19 @@ fn auth(a: Auth, req: http.Request, path: str, body: str) -> http.Response needs
     let method = req.method()
     let query = std.text.from_utf8_slice(req.query()) catch { std.Malformed { .. } => fail auth_error(400, "validation_failed", "The query is not UTF-8") }
     if path == "health" { return reply(200, "{\"version\":\"vivier\",\"name\":\"GoTrue\",\"description\":\"vivier, a local subset of the Auth API\"}") }
-    if path == "settings" { return reply(200, "{\"external\":{\"email\":true,\"phone\":false},\"disable_signup\":false,\"mailer_autoconfirm\":${a.set.autoconfirm},\"phone_autoconfirm\":true}") }
+    if path == "settings" { return reply(200, "{\"external\":{\"email\":true,\"phone\":false,\"anonymous_users\":${a.set.anonymous}},\"disable_signup\":false,\"mailer_autoconfirm\":${a.set.autoconfirm},\"phone_autoconfirm\":true}") }
     if path == "verify" && method is .Get { return open_link(a, query)? }
     let c = read_fields(body)?
-    if !c.phone.is_empty() { fail unsupported_auth("phone numbers") }
+    if !c.phone.is_empty() {
+        if path != "verify" { fail unsupported_auth("phone numbers") }
+        // No account can have a number, so no code is right.
+        let digits = if c.phone.starts_with("+") { c.phone[1..c.phone.len()].clone() } else { c.phone.clone() }
+        if digits.len() < 2 || digits.len() > 15 || digits.starts_with("0") || std.bytes.of_str(digits).any({ b => b < '0' || b > '9' }) { fail auth_error(400, "validation_failed", "Invalid phone number format (E.164 required)") }
+        fail auth_error(403, "otp_expired", "Token has expired or is invalid")
+    }
+    // What the project has turned off gets the real service's answer; the rest is said to be missing below.
+    if path == "sso" && a.set.off.contains("sso") { fail auth_error(404, "saml_provider_disabled", "SAML 2.0 is disabled") }
+    if path.starts_with("user/identities/") && a.set.off.contains("linking") { fail auth_error(404, "manual_linking_disabled", "Manual linking is disabled") }
     let wanted = param(query, "redirect_to")
     let redirect = allowed(if wanted.is_empty() { c.redirect } else { wanted }, a.set)
     if path.starts_with("admin/") || path == "invite" { return admin(a, req, path, query, c, redirect)? }
@@ -126,6 +141,7 @@ fn auth(a: Auth, req: http.Request, path: str, body: str) -> http.Response needs
     }
     if path == "reauthenticate" && method is .Get {
         let who = me(a, req)?
+        if who.email.is_empty() { fail auth_error(400, "validation_failed", "Reauthentication requires the user to have an email or a phone number") }
         let u = read_user(a.pool, [prepare(who.uid, "", a.set), issue(.Reauthentication, who.email, false)])?
         notify(a.set, a.set.reauthentication, u.email, Notice { kind: "reauthentication", hash: "", code: u.code.clone() }, u, a.issuer, redirect)?
         return reply(200, "{}")
@@ -139,7 +155,12 @@ fn auth(a: Auth, req: http.Request, path: str, body: str) -> http.Response needs
 
 /// Creates an account, confirmed at once or by mail.
 priv fn sign_up(a: Auth, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
-    if c.email.is_empty() { fail unsupported_auth("anonymous sign-ins") }
+    if c.email.is_empty() {
+        if !a.set.anonymous { fail auth_error(422, "anonymous_provider_disabled", "Anonymous sign-ins are disabled") }
+        let stmts: Vec<Stmt> = [prepare("", "", a.set), create_anonymous(c.data)]
+        stmts.append_move(move open("anonymous"))
+        return session(a.pool, stmts, a.issuer, auth_error(500, "unexpected_failure", "Database error creating anonymous user"))?
+    }
     let password = c.password ?? ""
     check_email(c.email)?
     check_password(password, a.set)?
@@ -225,6 +246,9 @@ priv fn sign_in(a: Auth, c: Fields, grant: str) -> str needs { Wire } fails { Re
             stmts.append_move(move open(rows[0][1]))
             session(a.pool, stmts, a.issuer, no_flow())?
         }
+        "web3" if a.set.off.contains("web3") => fail auth_error(422, "web3_provider_disabled", "Web3 provider is disabled")
+        "id_token" if a.set.off.contains("providers") => fail auth_error(400, "provider_disabled", "Provider is not enabled")
+        "web3" | "id_token" => fail unsupported_auth("signing in with another provider")
         _ => fail auth_error(400, "validation_failed", "unsupported_grant_type")
     }
 }
@@ -313,12 +337,14 @@ priv fn change_user(a: Auth, who: Me, c: Fields, redirect: str) -> str needs { W
     let changes_email = !c.email.is_empty() && std.text.ascii_lower_str(c.email) != who.email
     if (changes_email || c.password.is_some()) && lacks_factor(who) { fail auth_error(401, "insufficient_aal", "AAL2 session is required to update email or password when MFA is enabled.") }
     if c.password is .Some(p) {
+        if who.email.is_empty() && !changes_email { fail auth_error(422, "validation_failed", "Updating password of an anonymous user without an email or phone is not allowed") }
         check_password(p, a.set)?
         let same = run(a.pool, [stmt("select 1 from auth.users where id = $1::uuid and encrypted_password <> ''
                                          and encrypted_password = extensions.crypt($2::text, encrypted_password)", [who.uid.clone(), p.clone()])])?
         if !same.is_empty() { fail auth_error(422, "same_password", "New password should be different from the old password.") }
     }
     let stmts: Vec<Stmt> = [prepare(who.uid, c.password ?? "", a.set), update(c.data, "{}")]
+    if c.password.is_some() { stmts.append_move(move distrust(who.sid)) }
     if changes_email {
         check_email(c.email)?
         if look(a.pool, c.email, "", a.set)?.is_some() { fail email_exists() }
@@ -326,14 +352,14 @@ priv fn change_user(a: Auth, who: Me, c: Fields, redirect: str) -> str needs { W
         if a.set.autoconfirm { stmts.push(finish_change()) } else {
             let pkce = !c.challenge.is_empty()
             stmts.push(issue(.ChangeNew, c.email, pkce))
-            if a.set.secure_email_change { stmts.push(issue(.ChangeOld, who.email, pkce)) }
+            if a.set.secure_email_change && !who.email.is_empty() { stmts.push(issue(.ChangeOld, who.email, pkce)) }
             stmts.append_move(move remember(c, "email_change"))
         }
     }
     let u = read_user(a.pool, stmts)?
     if changes_email && !a.set.autoconfirm {
         notify(a.set, a.set.email_change, u.new_email, Notice { kind: "email_change", hash: u.change_hash.clone(), code: u.code.clone() }, u, a.issuer, redirect)?
-        if a.set.secure_email_change { notify(a.set, a.set.email_change, u.email, Notice { kind: "email_change", hash: u.change_old_hash.clone(), code: u.code_old.clone() }, u, a.issuer, redirect)? }
+        if a.set.secure_email_change && !who.email.is_empty() { notify(a.set, a.set.email_change, u.email, Notice { kind: "email_change", hash: u.change_old_hash.clone(), code: u.code_old.clone() }, u, a.issuer, redirect)? }
     }
     u.json
 }

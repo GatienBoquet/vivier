@@ -1,0 +1,210 @@
+/// PostgREST's query strings, read into a tree: one node per table, with the related tables inside.
+namespace vivier.api
+
+/// One column of `select`: `alias:column::cast.function()::function_cast`. The column may be a JSON path.
+pub struct Field { column: str, cast: str = "", alias: str = "", call: str = "", call_cast: str = "" }
+
+/// A table to read, or a related one, with everything that the query string says about it.
+pub struct Node {
+    /// What the query string calls it: a table, a constraint, a column or a function.
+    name: str, alias: str = "", hint: str = "", inner: bool = false, spread: bool = false,
+    fields: Vec<Field> = [], children: Vec<Node> = [],
+    /// Conditions, as key and value: a column with `eq.1`, or `or` with `(a.eq.1,b.eq.2)`.
+    filters: Vec<(str, str)> = [],
+    order: str = "", limit: Option<u64> = .None, offset: u64 = 0,
+    /// How it is related to the table around it; none for the outermost one.
+    link: Relation = Relation {},
+    /// Its SQL name, by which its columns go.
+    place: str = "",
+    /// The SQL name of its result, inside the table around it.
+    label: str = "",
+}
+
+/// A decoded query string.
+pub struct Query {
+    root: Node, columns: str = "", on_conflict: str = "",
+    /// The arguments of a function called with GET.
+    arguments: Vec<(str, str)> = [],
+}
+
+priv fn bad_query(message: str) -> Refusal { rest_error(400, "PGRST100", message) }
+
+/// Splits on commas that are outside double quotes, parentheses and braces.
+pub fn split_top(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let depth: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quoted && c == '\\' && i + 1 < s.len() { i += 1 }
+        else if c == '"' { quoted = !quoted }
+        else if !quoted && (c == '(' || c == '{') { depth += 1 }
+        else if !quoted && (c == ')' || c == '}') && depth > 0 { depth -= 1 }
+        else if !quoted && depth == 0 && c == ',' { out.push(s[start..i].clone()); start = i + 1 }
+        i += 1
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+/// What is before and after the first `mark`, of one or two letters, outside double quotes, if there is one.
+priv fn cut(s: str, mark: str) -> Option<(str, str)> {
+    let quoted = false
+    let i: u64 = 0
+    while i + mark.len() <= s.len() {
+        let c = s.byte(i)
+        if quoted && c == '\\' { i += 2; continue }
+        if c == '"' { quoted = !quoted }
+        else if !quoted && c == mark.byte(0) && (mark.len() == 1 || s.byte(i + 1) == mark.byte(1)) { return .Some((s[0..i].clone(), s[i + mark.len()..s.len()].clone())) }
+        i += 1
+    }
+    .None
+}
+
+/// Removes the double quotes and backslashes around a value.
+priv fn unquote(s: str) -> str {
+    if s.len() < 2 || !s.starts_with("\"") || !s.ends_with("\"") { return s.clone() }
+    let out = ""
+    let start: u64 = 1
+    let i: u64 = 1
+    while i < s.len() - 1 {
+        if s.byte(i) == '\\' && i + 1 < s.len() - 1 { out.push(s[start..i]); start = i + 1; i += 1 }
+        i += 1
+    }
+    out.push(s[start..s.len() - 1])
+    out
+}
+
+/// A type name. It goes into the SQL as it is, because `int` in quotes is not a type.
+priv fn type_name(text: str) -> str fails { Refusal } {
+    let word = text.trim()
+    let odd = std.bytes.of_str(word).any({ b => !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == ' ' || b >= 128) })
+    if word.is_empty() || odd { fail bad_query("\"failed to parse the type ($text)\"") }
+    word
+}
+
+/// Splits `alias:rest`; a cast has two colons.
+priv fn aliased(item: str) -> (str, str) {
+    if cut(item, ":") is .Some(p) { if !p.1.starts_with(":") && !p.0.contains("(") { return (unquote(p.0.trim()), p.1.trim()) } }
+    ("", item.clone())
+}
+
+priv fn parse_field(item: str) -> Field fails { Refusal } {
+    let (alias, rest) = aliased(item)
+    let f = Field { column: rest, alias }
+    if cut(f.column, "()") is .Some(p) {
+        let call = p.0.clone()
+        if p.1.starts_with("::") { f.call_cast = type_name(p.1[2..p.1.len()])? } else if !p.1.is_empty() { fail bad_query("\"failed to parse select parameter ($item)\"") }
+        f.column = "*"
+        if (try std.text.rsplit_once(call, ".")) is .Ok(q) { f.column = q.before.clone(); call = q.after.clone() }
+        let is_known = match call { "count" => true, "sum" | "avg" | "max" | "min" => f.column != "*", _ => false }
+        if !is_known { fail bad_query("\"failed to parse select parameter ($item)\"") }
+        f.call = call
+    }
+    if cut(f.column, "::") is .Some(p) { f.column = p.0.clone(); f.cast = type_name(p.1)? }
+    f
+}
+
+/// Whether an item with parentheses is a function over a column rather than a related table.
+priv fn is_call(head: str, rest: str) -> bool {
+    rest.starts_with(")") && (head == "count" || cut(head, ".").is_some())
+}
+
+/// Reads a `select` list into `n`.
+pub fn parse_select(spec: str, mut n: Node) fails { Refusal } {
+    for raw in split_top(spec) {
+        let item = raw.trim()
+        if item.is_empty() { continue }
+        let spread = item.starts_with("...")
+        let (alias, rest) = if spread { ("", item[3..item.len()].clone()) } else { aliased(item) }
+        let .Some(parts) = cut(rest, "(") else { n.fields.push(parse_field(item)?); continue }
+        if !spread && is_call(parts.0, parts.1) { n.fields.push(parse_field(item)?); continue }
+        if !parts.1.ends_with(")") { fail bad_query("\"failed to parse select parameter ($spec)\"") }
+        let marks = parts.0.split("!")
+        let child = Node { name: unquote(marks[0].trim()), alias, spread }
+        for m in marks.slice(1, marks.len()) {
+            if m == "inner" { child.inner = true } else if m != "left" { child.hint = unquote(m.trim()) }
+        }
+        parse_select(parts.1[0..parts.1.len() - 1], mut child)?
+        n.children.push(child)
+    }
+}
+
+priv fn decode(text: str) -> str fails { Refusal } {
+    let out = ""
+    std.url.decode_component(text.replace("+", " "), mut out) catch { std.Malformed { .. } => fail bad_query("bad escape in the query") }
+    out
+}
+
+/// Whether a value starts with an operator. In a call with GET, one that does not is an argument.
+priv fn has_operator(value: str) -> bool {
+    let rest = if value.starts_with("not.") { value[4..value.len()].clone() } else { value.clone() }
+    let .Some(p) = cut(rest, ".") else { return false }
+    let word = if cut(p.0, "(") is .Some(q) { q.0.clone() } else { p.0.clone() }
+    word == "is" || word == "in" || word == "isdistinct" || sign_of(word).is_some() || search_of(word).is_some()
+}
+
+priv fn not_embedded(name: str) -> Refusal {
+    explained(400, "PGRST108", "'$name' is not an embedded resource in this request", "null", json_str("Verify that '$name' is included in the 'select' query parameter."))
+}
+
+/// What a key of the query string sets on the table it names.
+priv enum Setting { Filter(str), Order, Limit(u64), Offset(u64) }
+
+/// Gives a setting to the related table at `path`, or to `n` itself when nothing is left of the path.
+priv fn give(mut n: Node, path: Vec<str>, at: u64, what: Setting, value: str) fails { Refusal } {
+    if at == path.len() {
+        match what {
+            .Filter(key) => n.filters.push((key.clone(), value.clone()))
+            .Order => n.order = value.clone()
+            .Limit(l) => n.limit = .Some(l)
+            .Offset(o) => n.offset = o
+        }
+        return
+    }
+    let i = n.children.find_index({ c => c.alias == path[at] || c.name == path[at] }) ?? fail not_embedded(path[at])
+    give(mut n.children[i], path, at + 1, what, value)?
+}
+
+/// Reads a query string about `name`. For a function, values without an operator are its arguments.
+pub fn parse_query(raw: str, name: str, is_call: bool) -> Query fails { Refusal } {
+    let q = Query { root: Node { name: name.clone() } }
+    let rest: Vec<(str, str)> = []
+    for pair in raw.split("&") {
+        if pair.is_empty() { continue }
+        let .Ok(p) = try std.text.split_once(pair, "=") else { continue }
+        let (key, value) = (decode(p.before)?, decode(p.after)?)
+        match key {
+            "select" => if q.root.fields.is_empty() && q.root.children.is_empty() { parse_select(value, mut q.root)? }
+            "columns" => q.columns = value
+            "on_conflict" => q.on_conflict = value
+            _ => rest.push((key, value))
+        }
+    }
+    if q.root.fields.is_empty() && q.root.children.is_empty() { q.root.fields.push(Field { column: "*" }) }
+    for pair in rest {
+        let (key, value) = (pair.0.clone(), pair.1.clone())
+        // The path to the related table ends at the last dot before a JSON path.
+        let path: Vec<str> = []
+        let last = key.clone()
+        while cut(last, ".") is .Some(p) {
+            if cut(p.0, "->").is_some() { break }
+            path.push(unquote(p.0))
+            last = p.1.clone()
+        }
+        if last == "and" || last == "or" {
+            if path.contains("not") { last = "not.$last"; path = [s.clone() for s in path if s != "not"] }
+            give(mut q.root, path, 0, .Filter(last), value)?
+            continue
+        }
+        match last {
+            "order" => give(mut q.root, path, 0, .Order, value)?
+            "limit" => give(mut q.root, path, 0, .Limit(std.num.parse_u64(value) catch { _ => fail bad_query("bad limit") }), "")?
+            "offset" => give(mut q.root, path, 0, .Offset(std.num.parse_u64(value) catch { _ => fail bad_query("bad offset") }), "")?
+            _ => if is_call && !has_operator(value) { q.arguments.push((unquote(key), value)) } else { give(mut q.root, path, 0, .Filter(last), value)? }
+        }
+    }
+    q
+}

@@ -1,7 +1,7 @@
 /// Vivier: ready-to-use local Supabase projects, one per coding agent.
 Package {
     name: "vivier"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "vivier.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
     deps: [

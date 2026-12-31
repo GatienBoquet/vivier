@@ -67,6 +67,7 @@ priv fn edit_user(a: Auth, uid: str, c: Fields) -> str needs { Wire } fails { Re
     if c.password is .Some(p) { check_password(p, a.set)? }
     check_ban(c.ban)?
     let stmts: Vec<Stmt> = [prepare(uid, c.password ?? "", a.set), update(c.data, c.app)]
+    if c.password.is_some() { stmts.append_move(move distrust("")) }
     if !c.email.is_empty() {
         check_email(c.email)?
         if look(a.pool, c.email, "", a.set)? is .Some(u) && u.id != uid { fail email_exists() }
@@ -89,11 +90,29 @@ priv fn invite(a: Auth, c: Fields) -> User needs { Wire } fails { Refusal, pg.Er
     read_user(a.pool, stmts)?
 }
 
+/// Makes the link that confirms a change of address, for the old address or for the new one.
+priv fn change_link(a: Auth, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
+    let is_new = c.kind == "email_change_new"
+    if !is_new && c.kind != "email_change_current" { fail auth_error(400, "validation_failed", "Invalid email action link type requested: ${c.kind}") }
+    if !is_new && !a.set.secure_email_change { fail auth_error(400, "validation_failed", "Enable secure email change to generate link for current email") }
+    check_email(c.email)?
+    let .Some(found) = look(a.pool, c.email, "", a.set)? else { fail auth_error(404, "user_not_found", "User with this email not found") }
+    check_email(c.new_email)?
+    if look(a.pool, c.new_email, "", a.set)?.is_some() { fail email_exists() }
+    let u = read_user(a.pool, [
+        prepare(found.id, "", a.set),
+        stmt("update auth.users set email_change = lower($1::text), email_change_confirm_status = 0 where id = $UID", [c.new_email.clone()]),
+        if is_new { issue(.ChangeNew, c.new_email, false) } else { issue(.ChangeOld, c.email, false) },
+    ])?
+    show_link(a, u, if is_new { u.change_hash } else { u.change_old_hash }, if is_new { u.code } else { u.code_old }, c.kind, "email_change", redirect)
+}
+
 /// Makes a link without mailing it, creating the account when the kind of link allows it.
 priv fn generate_link(a: Auth, c: Fields, redirect: str) -> str needs { Wire } fails { Refusal, pg.Error } {
     let kind = c.kind.clone()
     let u = if kind == "invite" { invite(a, c)? } else {
-        if kind != "signup" && kind != "magiclink" && kind != "recovery" { fail unsupported_auth("this kind of link") }
+        if kind.starts_with("email_change") { return change_link(a, c, redirect)? }
+        if kind != "signup" && kind != "magiclink" && kind != "recovery" { fail auth_error(400, "validation_failed", "Invalid email action link type requested: $kind") }
         check_email(c.email)?
         let known = look(a.pool, c.email, "", a.set)?
         if kind == "signup" { check_password(c.password ?? "", a.set)? }
@@ -109,6 +128,10 @@ priv fn generate_link(a: Auth, c: Fields, redirect: str) -> str needs { Wire } f
         stmts.push(issue(if kind == "signup" { .Confirmation } else { .Recovery }, c.email, false))
         read_user(a.pool, stmts)?
     }
-    let hash = if kind == "magiclink" || kind == "recovery" { u.recover_hash } else { u.confirm_hash }
-    "${u.json[0..u.json.len() - 1]},\"action_link\":${json_str(verify_url(a.issuer, hash, kind, redirect))},\"email_otp\":\"${u.code}\",\"hashed_token\":\"$hash\",\"verification_type\":\"$kind\",\"redirect_to\":${json_str(redirect)}}"
+    show_link(a, u, if kind == "magiclink" || kind == "recovery" { u.recover_hash } else { u.confirm_hash }, u.code, kind, kind, redirect)
+}
+
+/// An account with the link that was made for it.
+priv fn show_link(a: Auth, u: User, hash: str, code: str, kind: str, opens: str, redirect: str) -> str {
+    "${u.json[0..u.json.len() - 1]},\"action_link\":${json_str(verify_url(a.issuer, hash, opens, redirect))},\"email_otp\":\"$code\",\"hashed_token\":\"$hash\",\"verification_type\":\"$kind\",\"redirect_to\":${json_str(redirect)}}"
 }

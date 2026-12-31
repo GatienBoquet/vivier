@@ -53,23 +53,25 @@ priv layer Front: http.Exchange {
 }
 
 /// The API over two pools: one signs in as PostgREST does, the other as an administrator.
-priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Relations, issuer: str, home: Home): http.WorkerHandler needs { Wire } {
+priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Known, issuer: str, home: Home): http.WorkerHandler needs { Wire } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let now = std.time.wall_ns() / 1_000_000_000
-        let path = req.param(0) ?? ""
+        let path = ""
+        // A path with a broken escape names nothing.
+        std.url.decode_component(req.param(0) ?? "", mut path) catch { std.Malformed { .. } => path = "" }
         let service = meta.route_id % 4
         // Only uploads may hold something else than text, and they read the bytes themselves.
         let body = std.text.from_utf8_slice(req.body_bytes()) catch { std.Malformed { .. } => "" }
         let answer = try {
             match service {
                 REST => rest(users, known, req, path, body, now)?
-                FUNCTIONS => call(users, req, path, body, now)?
+                FUNCTIONS => call(users, known, req, path, body, now)?
                 AUTH => auth(Auth { pool: admins, set: home.settings, issuer, now }, req, path, body)?
-                _ => storage(Store { users, admins, files: if home.dir.is_empty() { "" } else { "${home.dir}/files" } }, req, path, body, now)?
+                _ => storage(Store { users, admins, files: if home.dir.is_empty() { "" } else { "${home.dir}/files" }, now }, req, path, body)?
             }
         } catch {
             Refusal { status, body } => reply(status, body)
-            e => { let r = if service == AUTH { auth_failure(e, path) } else { database_error(e, path, false) }; reply(r.status, r.body) }
+            e => { let r = if service == AUTH { auth_failure(e, path) } else { database_error(e, "public.$path", false) }; reply(r.status, r.body) }
         }
         open_to_pages(req, answer)
     }
@@ -77,10 +79,10 @@ priv layer Back(users: sql.pg.Pool, admins: sql.pg.Pool, known: Relations, issue
 
 /// Connections as `user`. Signing in costs several milliseconds, so one is ready before the first request,
 /// and the others are opened when several requests come together.
-priv fn pool_for(user: str, db_port: u16) -> sql.pg.Pool needs { Wire } fails { sql.Error } {
+priv fn pool_for(user: str, db_port: u16, path: str) -> sql.pg.Pool needs { Wire } fails { sql.Error } {
     let config = pg.Config {
         host: "127.0.0.1", port: db_port, user: user.clone(), password: "postgres", database: "postgres",
-        sslmode: .Disable, options: "-c search_path=public,extensions",
+        sslmode: .Disable, options: "-c search_path=$path",
     }
     let pool = sql.pg.Pool.open(sql.pg.PoolConfig { pg: config, max_size: WORKERS, min_idle: 1 })?
     errdefer pool.close()
@@ -89,18 +91,20 @@ priv fn pool_for(user: str, db_port: u16) -> sql.pg.Pool needs { Wire } fails { 
 }
 
 /// Serves the API on `port` for the database on `db_port`, until the process is stopped. `dir` holds the
-/// settings (`auth.json`) and files; `api.pid` appears there once the API accepts connections. An empty `dir`
+/// settings (`settings.json`) and files; `api.pid` appears there once the API accepts connections. An empty `dir`
 /// means default settings and no Storage.
 pub fn serve(port: u16, db_port: u16, dir: str) needs { Wire, std.sys.Process, std.tasks.Tasks }
     fails { sql.Error, std.sys.IoError, http.WorkerLimitExceeded, cache.Error }
 {
     let home = Home { dir: dir.clone(), settings: read_settings(dir)? }
-    let users = pool_for("authenticator", db_port)?
+    let users = pool_for("authenticator", db_port, "${home.settings.schemas[0]},${home.settings.search_path}")?
     defer users.close()
-    let admins = pool_for("supabase_admin", db_port)?
+    let admins = pool_for("supabase_admin", db_port, "public,extensions")?
     defer admins.close()
-    let known = Relations { found: cache.ShardedCache.new(cache.Config { max_entries: 4096, ttl_ns: RELATION_TTL_NS }, WORKERS)? }
-    defer known.found.close()
+    let kept = cache.Config { max_entries: 4096, ttl_ns: KNOWN_TTL_NS }
+    let known = Known { relations: cache.ShardedCache.new(kept, WORKERS)?, functions: cache.ShardedCache.new(kept, WORKERS)?, api: api_settings(admins, home.settings) }
+    defer known.relations.close()
+    defer known.functions.close()
     let workers = http.WorkerPool.new(http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight: WAITING },
         workers: std.num.min(WORKERS, http.WorkerPool.max_workers()),

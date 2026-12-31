@@ -6,7 +6,7 @@
 Start the project first, with its migrations and seeds:
   SUPABASE_EXPERIMENTAL_STACK_ENABLED=1 supabase start --runtime native
 This stops it, so that its data directory is complete and clones need no recovery. Linux only."""
-import json, os, re, shutil, subprocess, sys, urllib.request
+import json, os, re, shutil, subprocess, sys, urllib.error, urllib.request
 
 # Supabase's own subjects and links, for the mails that a project does not customize.
 MAILS = {
@@ -17,6 +17,14 @@ MAILS = {
 
 def fetch(url):
     return urllib.request.urlopen(url, timeout=60).read().decode()
+
+
+def wake(url):
+    """A service starts on its first request, even one that it refuses."""
+    try:
+        fetch(url)
+    except urllib.error.HTTPError:
+        pass
 
 
 def processes():
@@ -41,16 +49,26 @@ def milliseconds(duration):
     return int(sum(float(n) * units[u] for n, u in re.findall(r'([\d.]+)(ms|s|m|h)', duration)))
 
 
-def auth_settings(api):
-    """What the real Auth service was given. It starts on its first request."""
-    fetch(api + '/auth/v1/health')
+def service(variable, text):
+    """What a service of this project was given: the environment where `variable` contains `text`."""
     for _, _, env in processes():
         found = dict(e.split('=', 1) for e in env if '=' in e)
-        if 'GOTRUE_SITE_URL' in found and found.get('API_EXTERNAL_URL', '').startswith(api):
-            break
-    else:
-        sys.exit('Could not find the Auth service of this project.')
-    get = lambda name, default='': found.get('GOTRUE_' + name) or default
+        if text in found.get(variable, ''):
+            return found
+    sys.exit(f'Could not find the service of this project that has {variable}.')
+
+
+def rest_settings(db_port):
+    rest = service('PGRST_DB_URI', f':{db_port}/')
+    return {
+        'schemas': [s.strip() for s in rest['PGRST_DB_SCHEMAS'].split(',')], 'max_rows': int(rest.get('PGRST_DB_MAX_ROWS') or 1000),
+        'search_path': rest.get('PGRST_DB_EXTRA_SEARCH_PATH') or 'public',
+    }
+
+
+def auth_settings(api):
+    auth = service('API_EXTERNAL_URL', api)
+    get = lambda name, default='': auth.get('GOTRUE_' + name) or default
 
     def mail(name):
         subject, word = MAILS[name]
@@ -58,7 +76,11 @@ def auth_settings(api):
         html = fetch(url) if url else f'<h2>{subject}</h2><p><a href="{{{{ .ConfirmationURL }}}}">{word}</a></p><p>{{{{ .Token }}}}</p>'
         return {'subject': get('MAILER_SUBJECTS_' + name.upper(), subject), 'html': html}
 
+    on = lambda pattern: any(re.fullmatch('GOTRUE_' + pattern, name) and value == 'true' for name, value in auth.items())
+    others = {'linking': 'SECURITY_MANUAL_LINKING_ENABLED', 'providers': r'EXTERNAL_(?!EMAIL|PHONE|ANONYMOUS|WEB3)\w+_ENABLED', 'sso': 'SAML_ENABLED', 'web3': r'EXTERNAL_WEB3_\w+_ENABLED'}
+
     return {
+        'anonymous': on('EXTERNAL_ANONYMOUS_USERS_ENABLED'), 'off': [name for name, pattern in others.items() if not on(pattern)],
         'site_url': get('SITE_URL'), 'redirects': [u for u in get('URI_ALLOW_LIST').split(',') if u],
         'autoconfirm': get('MAILER_AUTOCONFIRM') == 'true', 'secure_email_change': get('MAILER_SECURE_EMAIL_CHANGE_ENABLED') == 'true',
         'otp_length': int(get('MAILER_OTP_LENGTH', 6)), 'otp_seconds': int(get('MAILER_OTP_EXP', 3600)), 'mail_wait_ms': milliseconds(get('SMTP_MAX_FREQUENCY', '1s')),
@@ -92,8 +114,11 @@ def main(supabase, project, out):
     for name in ('postgresql.conf', 'pg_hba.conf'):
         text = open(f'{sockets}/{name}').read().replace(data, '../data')
         open(f'{out}/conf/{name}', 'w').write(text)
-    settings = auth_settings(endpoints['auth']['http']['url'])
-    json.dump(settings, open(f'{out}/auth.json', 'w'), ensure_ascii=False)
+    api = endpoints['auth']['http']['url']
+    wake(api + '/auth/v1/health')
+    wake(api + '/rest/v1/')
+    settings = {**auth_settings(api), **rest_settings(endpoints['database']['sql']['port'])}
+    json.dump(settings, open(f'{out}/settings.json', 'w'), ensure_ascii=False)
     web = endpoints.get('mail', {}).get('http', {}).get('port')
     mail = settings['smtp_port'] and web and mailpit(settings['smtp_port'], web)
     if mail:

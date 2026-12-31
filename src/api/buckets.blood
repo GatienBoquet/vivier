@@ -1,0 +1,89 @@
+/// Managing buckets, under the row-level security of `storage.buckets`.
+namespace vivier.api
+
+/// The start of the JSON of a bucket.
+priv fn shown() -> str { "json_build_object('id', id, 'name', name, 'owner', coalesce(owner_id, owner::text, ''), 'public', public,
+  'file_size_limit', file_size_limit, 'allowed_mime_types', allowed_mime_types, 'created_at', ${moment("created_at")}, 'updated_at', ${moment("updated_at")}, 'versioning_status', versioning_status" }
+
+priv fn said(what: str) -> http.Response { reply(200, "{\"message\":\"$what\"}") }
+
+/// Reads a size such as `20MB` or a number of bytes; none when the body has none.
+priv fn size_limit(body: str) -> str fails { Refusal } {
+    let given = try {
+        let field = std.json.Cursor.new(std.bytes.of_str(body)).opt_field("file_size_limit")?
+        if field is .Some(f) { std.text.from_utf8_slice(f.raw()?)?.replace("\"", "") } else { "" }
+    } catch { _ => fail bad_request("Invalid JSON") }
+    let text = std.text.ascii_lower_str(given)
+    if text.is_empty() { return "" }
+    let bad = bad_request("Invalid file size format, hint: use 20GB / 20MB / 30KB / 3B")
+    let digits = text.clone()
+    let unit: f64 = 1.0
+    let units: Vec<(str, f64)> = [("gb", 1e9), ("mb", 1e6), ("kb", 1e3), ("b", 1.0)]
+    for u in units {
+        if (try std.text.strip_suffix(text, u.0)) is .Ok(d) { digits = d.clone(); unit = u.1; break }
+    }
+    let size = (std.num.parse_f64(digits) catch { std.Malformed { .. } => fail bad }) * unit
+    if size < 0.0 { fail bad }
+    if size > MAX_BODY.to_f64() { fail storage_error(413, "EntityTooLarge", "Payload too large", "The object exceeded the maximum allowed size") }
+    "${(size + 0.5).to_u64()}"
+}
+
+/// Answers one request about buckets; `path` is what follows `bucket/`.
+priv fn buckets(s: Store, who: Caller, req: http.Request, path: str, body: str) -> http.Response needs { Wire } fails { Refusal, pg.Error } {
+    let method = req.method()
+    let limit = if method is .Post || method is .Put { size_limit(body)? } else { "" }
+    match method {
+        .Get if path.is_empty() => {
+            let (column, way) = (asked(req, "sortColumn") ?? "", asked(req, "sortOrder") ?? "asc")
+            let order = if ["id", "name", "created_at", "updated_at"].any({ c => c == column }) { "order by $column ${if way == "desc" { "desc" } else { "asc" }}" } else { "" }
+            let rows = run(s.users, [become(who, true), stmt("
+                select coalesce(json_agg(b), '[]')::text from (select ${shown()}, 'type', type) b from storage.buckets where position(lower($1) in lower(name)) > 0 $order
+                 limit nullif($2, '')::bigint offset $3::bigint) _", [asked(req, "search") ?? "", asked(req, "limit") ?? "", asked(req, "offset") ?? "0"])])?
+            reply(200, rows[0][0].clone())
+        }
+        .Get => {
+            let rows = run(s.users, [become(who, true), stmt("select ${shown()})::text from storage.buckets where id = $1", [path.clone()])])?
+            if rows.is_empty() { fail no_bucket() }
+            reply(200, rows[0][0].clone())
+        }
+        .Post if path.is_empty() => {
+            let name = try { std.json.Cursor.new(std.bytes.of_str(body)).field("name")?.as_str()? } catch { _ => fail bad_request("body must have required property 'name'") }
+            if !is_key(name) || name.len() > 100 || name.contains("/") || name.trim() != name { fail storage_error(400, "InvalidBucketName", "Invalid Input", "Bucket name invalid") }
+            run(s.users, [become(who, false), stmt("
+                insert into storage.buckets(id, name, public, owner, owner_id, file_size_limit, allowed_mime_types)
+                select coalesce(nullif(b->>'id', ''), b->>'name'), b->>'name', coalesce((b->>'public')::boolean, false), nullif($2, '')::uuid, nullif($2, ''), nullif($3, '')::bigint,
+                       case when jsonb_typeof(b->'allowed_mime_types') = 'array' then array(select jsonb_array_elements_text(b->'allowed_mime_types')) end
+                  from (select $1::jsonb b) _", [body.clone(), owner_of(who), limit])]) catch {
+                pg.Error.Server(e) => fail if e.is_unique() { storage_error(409, "BucketAlreadyExists", "Duplicate", "The resource already exists") } else { refused(pg.Error.Server(e)) }
+                e => fail e
+            }
+            reply(200, "{\"name\":${json_str(name)}}")
+        }
+        .Put => {
+            let rows = run(s.users, [become(who, false), stmt("
+                update storage.buckets set public = coalesce((b->>'public')::boolean, public), updated_at = now(),
+                       file_size_limit = case when b ? 'file_size_limit' then nullif($3, '')::bigint else file_size_limit end,
+                       allowed_mime_types = case when not b ? 'allowed_mime_types' then allowed_mime_types
+                                                 when jsonb_typeof(b->'allowed_mime_types') = 'array' then array(select jsonb_array_elements_text(b->'allowed_mime_types')) end
+                  from (select $2::jsonb b) _ where id = $1 returning 1", [path.clone(), body.clone(), limit])]) catch { e => fail refused(e) }
+            if rows.is_empty() { fail no_bucket() }
+            said("Successfully updated")
+        }
+        .Post => {
+            let bucket = std.text.strip_suffix(path, "/empty") catch { NotFound => fail unsupported("this Storage endpoint") }
+            if run(s.users, [become(who, true), stmt("select 1 from storage.buckets where id = $1", [bucket.clone()])])?.is_empty() { fail no_bucket() }
+            let rows = run(s.admins, [stmt("select set_config('storage.allow_delete_query', 'true', true)", []), stmt("delete from storage.objects where bucket_id = $1 returning version", [bucket.clone()])])?
+            for r in rows { drop_file(s, r[0]) }
+            said("Empty bucket has been queued. Completion may take up to an hour.")
+        }
+        .Delete => {
+            let found = run(s.admins, [stmt("select exists (select 1 from storage.objects where bucket_id = id_)::text from (select id id_ from storage.buckets where id = $1) _", [path.clone()])])?
+            if found.is_empty() { fail no_bucket() }
+            if found[0][0] == "true" { fail storage_error(409, "ResourceNotEmpty", "ResourceNotEmpty", "The bucket you tried to delete is not empty") }
+            let rows = run(s.users, [become(who, false), stmt("delete from storage.buckets where id = $1 returning 1", [path.clone()])]) catch { e => fail refused(e) }
+            if rows.is_empty() { fail no_bucket() }
+            said("Successfully deleted")
+        }
+        _ => fail unsupported("this Storage endpoint")
+    }
+}

@@ -1,16 +1,17 @@
-/// The project's settings for Auth, and which links they allow.
+/// The project's settings, and which links they allow.
 namespace vivier.api
 
 /// A mail template.
 @derive(std.Json)
 pub struct Template { subject: str, html: str }
 
-/// The Auth settings, taken from the real service when the template was made.
+/// The settings of the project, taken from the real services when the template was made. `off` names what the project
+/// does not use among what Vivier does not have.
 @derive(std.Json)
 pub struct Settings {
     site_url: str, redirects: Vec<str>, autoconfirm: bool, secure_email_change: bool,
     otp_length: u64, otp_seconds: u64, mail_wait_ms: u64, min_password: u64, required: str,
-    smtp_port: u16, sender: str, sender_name: str,
+    smtp_port: u16, sender: str, sender_name: str, anonymous: bool, off: Vec<str>, schemas: Vec<str>, max_rows: u64, search_path: str,
     confirmation: Template, recovery: Template, magic_link: Template, invite: Template, email_change: Template, reauthentication: Template,
 }
 
@@ -26,7 +27,8 @@ pub fn Settings.default() -> Settings {
     Settings {
         site_url: "http://127.0.0.1:3000", redirects: [], autoconfirm: true, secure_email_change: true,
         otp_length: 6, otp_seconds: 3600, mail_wait_ms: 1000, min_password: 6, required: "",
-        smtp_port: 0, sender: "admin@email.com", sender_name: "Admin",
+        smtp_port: 0, sender: "admin@email.com", sender_name: "Admin", anonymous: false,
+        off: ["linking", "providers", "sso", "web3"], schemas: ["public", "graphql_public"], max_rows: 1000, search_path: "public,extensions",
         confirmation: plain("Confirm your email", "Confirm"), recovery: plain("Reset your password", "Reset password"),
         magic_link: plain("Your sign-in link", "Sign in"), invite: plain("You have been invited", "Accept"),
         email_change: plain("Confirm your new email", "Confirm"), reauthentication: plain("Your code", "Code"),
@@ -35,7 +37,7 @@ pub fn Settings.default() -> Settings {
 
 /// The settings in `dir`, or the defaults when there are none.
 pub fn read_settings(dir: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$dir/auth.json"
+    let path = "$dir/settings.json"
     if dir.is_empty() || !std.sys.Fs.exists(path)? { return Settings.default() }
     try { std.json.decode<Settings>(std.sys.Fs.read_text(path)?)? } catch { std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }, _ => fail std.sys.io(.Invalid, path) }
 }

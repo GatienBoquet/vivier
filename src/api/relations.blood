@@ -1,99 +1,160 @@
-/// Related tables in `select`, joined by their foreign keys.
+/// How tables are related: by foreign keys, also seen through views and join tables, or by a function that
+/// takes a row and returns rows.
 namespace vivier.api
 
-/// A related table: its name, whether at most one of its rows matches, and the join.
-pub struct Relation { table: str, to_one: bool, on: str }
+/// A table as a query reads it, and its relation to the table around it.
+pub struct Relation {
+    /// The table, whether at most one of its rows matches, and the columns of the other table that this needs.
+    table: str = "", to_one: bool = false, needs: Vec<str> = [],
+    /// What to read from, what else to read from, and the condition.
+    source: str = "", also: str = "", on: str = "",
+}
 
-/// The relations found lately, shared by all workers.
-pub struct Relations { found: cache.ShardedCache<str, Relation> }
+/// What is known of the database, shared by all workers.
+pub struct Known { relations: cache.ShardedCache<str, Relation>, functions: cache.ShardedCache<str, Vec<Function>>, api: ApiSettings }
 
-/// How long a relation is reused. Short, because a migration may change it at any time.
-priv const RELATION_TTL_NS: u64 = 1_000_000_000
+/// How long a relation or a function is reused. Short, because a migration may change it at any time.
+priv const KNOWN_TTL_NS: u64 = 1_000_000_000
 
-// $1 is the table, $2 the target (a table, a constraint or a column) and $3 the hint. In `on`, the related
-// table goes by its name after a tilde, so that a table may be related to itself.
+/// Which column of which table each column of a view shows. Postgres keeps the query of a view as a tree in its
+/// own notation; the replacements that make JSON of it come from PostgREST (see THIRD_PARTY.md).
+priv const VIEW_COLUMNS: str = "
+  select (x->>'resno')::int2, (x->>'resorigtbl')::oid, (x->>'resorigcol')::int2 from pg_rewrite r,
+  json_array_elements(replace(replace(replace(replace(replace(replace(replace(regexp_replace(replace(replace(replace(
+    replace(replace(replace(replace(replace(replace(replace(replace(r.ev_action::text, '<>', '()'), ',', ''),
+    E'\\\\{', ''), E'\\\\}', ''), ' :targetList ', ',\"targetList\":'), ' :resno ', ',\"resno\":'),
+    ' :resorigtbl ', ',\"resorigtbl\":'), ' :resorigcol ', ',\"resorigcol\":'), '{', '{ :'), '((', '{(('), '({', '{({'),
+    ' :[^}{,]+', ',\"\":', 'g'), ',\"\":}', '}'), ',\"\":,', ','), '{(', '('), '{,', '{'), '(', '['), ')', ']'), ' ', ',')::json->0->'targetList') x
+  where r.rulename = '_RETURN' and r.ev_class = "
+
+// $1 is the schema, $2 the table, $3 what was asked for (a table, a function, a constraint or a column), $4 the
+// hint, and $5 the schemas of the API. \u{1} stands for the related table, and \u{2} for the one around it.
 priv const FIND_RELATION: str = "
-with this as (
-  select oid from pg_class where relname = $1 and relnamespace = 'public'::regnamespace
+with recursive named as (
+  select c.oid, c.relname, c.relkind, c.reltype, c.relnamespace from pg_class c join pg_namespace n on n.oid = c.relnamespace
+   where n.nspname = $1::text and c.relname in ($2::text, $3::text) and c.relkind in ('r', 'v', 'm', 'f', 'p')
+), computed as (
+  select format('%I.%I(\u{2}::%I.%I)', $1, p.proname, $1, this.relname) as source, o.relname, not p.proretset or p.prorows = 1 as to_one
+    from named this, pg_proc p join pg_class o on o.reltype = p.prorettype and o.reltype <> 0
+   where this.relname = $2 and p.proname = $3 and p.pronamespace = this.relnamespace and p.pronargs = 1 and p.proargtypes[0] = this.reltype
+), entries(view, num, base, col) as (
+  select named.oid, e.* from named, lateral (VIEW_COLUMNS named.oid) e(num, base, col) where relkind in ('v', 'm')
+  union
+  select t.view, t.num, e.base, e.col from entries t join pg_class c on c.oid = t.base and c.relkind in ('v', 'm'), lateral (VIEW_COLUMNS c.oid) e(num, base, col) where e.num = t.col
+), around as (
+  select oid from named where relname = $2 union select base from entries, named where view = oid and relname = $2
 ), keys as (
-  select c.*, c.conrelid = this.oid as to_one,
-         case when c.conrelid = this.oid then c.confrelid else c.conrelid end as other,
-         (select string_agg(a.attname, ',') from pg_attribute a
-           where a.attrelid = c.conrelid and a.attnum = any(c.conkey)) as cols
-    from pg_constraint c, this
-   where c.contype = 'f' and this.oid in (c.conrelid, c.confrelid)
+  select c.*, exists (select 1 from pg_constraint u where u.conrelid = c.conrelid and u.contype in ('p', 'u') and u.conkey <@ c.conkey and u.conkey @> c.conkey) as single
+    from pg_constraint c
+   where c.contype = 'f' and c.conparentid = 0 and (c.conrelid in (table around) or c.confrelid in (table around)
+      or c.conrelid in (select conrelid from pg_constraint where contype = 'f' and confrelid in (table around)))
+), sides as (
+  select oid as key, true as holds, conrelid as rel, conkey as nums from keys union all select oid, false, confrelid, confkey from keys
+), ends as (
+  select key, holds, rel, (select array_agg(a.attname::text order by ord) from unnest(nums) with ordinality u(n, ord) join pg_attribute a on a.attrelid = rel and a.attnum = n) as cols from sides
+  union all
+  select key, holds, v.view, (select array_agg((select a.attname::text from entries e join pg_attribute a on a.attrelid = e.view and a.attnum = e.num where e.view = v.view and e.base = rel and e.col = n order by e.num limit 1) order by ord)
+                                from unnest(nums) with ordinality u(n, ord))
+    from sides join (select distinct view, base from entries) v on v.base = rel
+   where not exists (select 1 from unnest(nums) n where not exists (select 1 from entries e where e.view = v.view and e.base = rel and e.col = n))
+), found as (
+  select k.conname::text as con, '' as also, me.cols, it.cols as others, o.relname::text as other, o.relkind in ('v', 'm') as is_view, me.rel = it.rel as is_self,
+         case when k.single then 'one-to-one' when me.holds then 'many-to-one' else 'one-to-many' end as kind, me.holds,
+         (select string_agg(format('\u{1}.%I = \u{2}.%I', b, a), ' and ') from unnest(me.cols, it.cols) u(a, b)) as cond,
+         format('%s using %s(%s) and %s(%s)', k.conname, $2, array_to_string(me.cols, ', '), o.relname, array_to_string(it.cols, ', ')) as words, k.conname::text as mark
+    from keys k join ends me on me.key = k.oid join named this on this.oid = me.rel and this.relname = $2
+    join ends it on it.key = k.oid and it.holds <> me.holds join pg_class o on o.oid = it.rel join pg_namespace n on n.oid = o.relnamespace
+   where n.nspname = $1
+  union all
+  select '', format('%I.%I', jn.nspname, j.relname), me.cols, it.cols, o.relname, o.relkind in ('v', 'm'), me.rel = it.rel, 'many-to-many', false,
+         (select string_agg(format('%I.%I.%I = \u{1}.%I', jn.nspname, j.relname, a.attname, u.c), ' and ') from unnest(k2.conkey, it.cols) u(n, c) join pg_attribute a on a.attrelid = j.oid and a.attnum = n) || ' and ' ||
+         (select string_agg(format('%I.%I.%I = \u{2}.%I', jn.nspname, j.relname, a.attname, u.c), ' and ') from unnest(k1.conkey, me.cols) u(n, c) join pg_attribute a on a.attrelid = j.oid and a.attnum = n),
+         format('%s using %s(%s) and %s(%s)', j.relname, k1.conname, h1.names, k2.conname, h2.names), j.relname
+    from keys k1 join keys k2 on k2.conrelid = k1.conrelid and k2.oid <> k1.oid and not k1.single and not k2.single
+    join ends me on me.key = k1.oid and not me.holds join named this on this.oid = me.rel and this.relname = $2
+    join ends it on it.key = k2.oid and not it.holds join pg_class o on o.oid = it.rel join pg_namespace n on n.oid = o.relnamespace
+    join pg_class j on j.oid = k1.conrelid join pg_namespace jn on jn.oid = j.relnamespace
+    join pg_constraint p on p.conrelid = j.oid and p.contype = 'p' and k1.conkey || k2.conkey <@ p.conkey,
+    lateral (select string_agg(a.attname, ', ' order by ord) from unnest(k1.conkey) with ordinality u(n, ord) join pg_attribute a on a.attrelid = j.oid and a.attnum = n) h1(names),
+    lateral (select string_agg(a.attname, ', ' order by ord) from unnest(k2.conkey) with ordinality u(n, ord) join pg_attribute a on a.attrelid = j.oid and a.attnum = n) h2(names)
+   where n.nspname = $1 and jn.nspname = any($5)
+), wanted as (
+  select * from found where case
+    when is_self and $4 = '' then other = $3 and kind = 'one-to-many' or cols = array[$3] and kind = 'many-to-one'
+    when is_self then other = $3 and kind = 'one-to-many' and others = array[$4]
+    when $4 = '' then other = $3 or not is_view and (con = $3 or kind <> 'many-to-many' and cols = array[$3])
+    else other = $3 and ($4 = mark or kind <> 'many-to-many' and (cols = array[$4] or others = array[$4])) end
 )
-select o.relname,
-       (k.to_one or exists (
-         select 1 from pg_index i
-          where i.indrelid = k.conrelid and i.indisunique and i.indpred is null
-            and (select array_agg(x order by x) from unnest(i.indkey::int2[]) x)
-              = (select array_agg(x order by x) from unnest(k.conkey) x)))::text,
-       (select string_agg(format('%I.%I = %I.%I',
-                 '~' || o.relname, case when k.to_one then there.attname else here.attname end,
-                 $1, case when k.to_one then here.attname else there.attname end), ' and ')
-          from unnest(k.conkey, k.confkey) pair(here, there)
-          join pg_attribute here on here.attrelid = k.conrelid and here.attnum = pair.here
-          join pg_attribute there on there.attrelid = k.confrelid and there.attnum = pair.there)
-  from keys k join pg_class o on o.oid = k.other
- where o.relnamespace = 'public'::regnamespace
-   and (o.relname = $2 or k.conname = $2 or (k.to_one and k.cols = $2))
-   and ($3 = '' or k.conname = $3 or k.cols = $3)"
+select relname::text, to_one::text, '*', source, '', '', '', '' from computed
+union all
+select other, (kind in ('one-to-one', 'many-to-one'))::text, (select string_agg('\"' || replace(c, '\"', '\"\"') || '\"', chr(3)) from unnest(cols) c), format('%I.%I', $1, other), also, cond,
+       json_build_object('cardinality', kind, 'embedding', $2 || ' with ' || other, 'relationship', words)::text, format('''%s!%s''', other, mark)
+  from (select * from wanted where not exists (table computed) order by kind, con, mark) _"
 
 /// Finds how `table` and `target` are related. Failures are not remembered, so a new foreign key works at once.
-priv fn relation(pool: sql.pg.Pool, known: Relations, table: str, target: str, hint: str) -> Relation needs { Wire } fails { Refusal } {
-    let key = "$table\n$target\n$hint"
+priv fn relation(pool: sql.pg.Pool, known: Known, schema: str, table: str, target: str, hint: str) -> Relation needs { Wire } fails { Refusal } {
+    let key = "$schema\n$table\n$target\n$hint"
     let now = std.time.wall_ns().to_u64()
-    let saved = std.sync.Mutex.with(known.found.shard_for_str(key), { mut c => c.get_at(key, now) })
+    let saved = std.sync.Mutex.with(known.relations.shard_for_str(key), { mut c => c.get_at(key, now) })
     if move saved is .Some(r) { return r }
-    let rows = run(pool, [stmt(FIND_RELATION, [table.clone(), target.clone(), hint.clone()])]) catch { e => fail database_error(e, table, false) }
-    if rows.is_empty() { fail rest_error(400, "PGRST200", "Could not find a relationship between '$table' and '$target' in the schema cache") }
-    if rows.len() > 1 { fail rest_error(300, "PGRST201", "Could not embed because more than one relationship was found for '$table' and '$target'") }
-    let r = Relation { table: rows[0][0].clone(), to_one: rows[0][1] == "true", on: rows[0][2].clone() }
-    std.sync.Mutex.with(known.found.shard_for_str(key), { mut c => { let _ = c.put_at(key.clone(), r.clone(), now) } })
+    let schemas = pg.encode_text_array([.Some(s.clone()) for s in known.api.schemas])
+    let rows = run(pool, [stmt(FIND_RELATION.replace("VIEW_COLUMNS ", VIEW_COLUMNS), [schema.clone(), table.clone(), target.clone(), hint.clone(), schemas])]) catch { e => fail database_error(e, "$schema.$table", false) }
+    if rows.is_empty() {
+        let there = run(pool, [stmt(FIND_TABLE, [schema.clone(), table.clone()])]) catch { e => fail database_error(e, "$schema.$table", false) }
+        if there.is_empty() { fail no_table("$schema.$table") }
+        let near = run(pool, [stmt("
+            select distinct o.relname::text from pg_constraint c join pg_class o on o.oid in (c.conrelid, c.confrelid)
+             where c.contype = 'f' and to_regclass(format('%I.%I', $1::text, $2::text)) in (c.conrelid, c.confrelid) order by 1", [schema.clone(), table.clone()])]) catch { _ => [] }
+        let meant: Option<str> = if near.any({ r => r[0] == target }) { .None } else { nearest(target, [r[0].clone() for r in near if r[0] != table], 33) }
+        let by = if hint.is_empty() { "" } else { " using the hint '$hint'" }
+        fail explained(400, "PGRST200", "Could not find a relationship between '$table' and '$target' in the schema cache",
+            json_str("Searched for a foreign key relationship between '$table' and '$target'$by in the schema '$schema', but no matches were found."),
+            if meant is .Some(m) { json_str("Perhaps you meant '$m' instead of '$target'.") } else { "null" })
+    }
+    if rows.len() > 1 {
+        let ways = std.text.join([r[7].clone() for r in rows], ", ")
+        fail explained(300, "PGRST201", "Could not embed because more than one relationship was found for '$table' and '$target'",
+            "[${std.text.join([r[6].clone() for r in rows], ",")}]", json_str("Try changing '$target' to one of the following: $ways. Find the desired relationship in the 'details' key."))
+    }
+    let one = rows[0]
+    let r = Relation { table: one[0].clone(), to_one: one[1] == "true", needs: one[2].split("\u{3}"), source: one[3].clone(), also: one[4].clone(), on: one[5].clone() }
+    std.sync.Mutex.with(known.relations.shard_for_str(key), { mut c => { let _ = c.put_at(key.clone(), r.clone(), now) } })
     r
 }
 
-/// The text of a single filter with its value, if any, written in place. The value always comes last.
-priv fn inline(s: Stmt) -> str fails { Refusal } {
-    if s.params.is_empty() { return s.text.clone() }
-    let tail = if s.text.ends_with(")") { ")" } else { "" }
-    let .Some(bytes) = s.params[0].bytes else { fail bad_query("invalid value") }
-    let value = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail bad_query("invalid value") }
-    let quoted = pg.quote_literal(value) catch { _ => fail bad_query("invalid value") }
-    "${s.text[0..s.text.len() - "$1".len() - tail.len()]}$quoted$tail"
+priv const FIND_COLUMNS: str = "
+select '\"' || replace(attname, '\"', '\"\"') || '\"' from pg_attribute where attrelid = to_regclass($1) and attnum > 0 and not attisdropped order by attnum"
+
+/// Whether `n` has aggregates.
+priv fn counts(n: Node) -> bool { n.fields.any({ f => !f.call.is_empty() }) }
+
+/// Replaces the star of `n`, if any, by the names of the columns of its table.
+priv fn name_columns(pool: sql.pg.Pool, mut n: Node) needs { Wire } fails { Refusal } {
+    if !n.fields.any({ f => f.column == "*" && f.call.is_empty() }) { return }
+    let names = run(pool, [stmt(FIND_COLUMNS, [n.link.source.clone()])]) catch { e => fail database_error(e, n.link.table, false) }
+    if names.is_empty() { return }
+    let all: Vec<Field> = []
+    for f in n.fields {
+        if f.column == "*" && f.call.is_empty() { for name in names { all.push(Field { column: name[0].clone() }) } } else { all.push(f.clone()) }
+    }
+    n.fields = all
 }
 
-/// Resolves every `alias:table!hint(columns)` of a select list, one level deep. The filters on a related
-/// table go into its SQL, and leave `q`.
-priv fn resolve(pool: sql.pg.Pool, known: Relations, table: str, mut q: Query) needs { Wire } fails { Refusal } {
-    for raw in split_top(q.select) {
-        let item = raw.trim()
-        let parts = std.text.split_once(item, "(") catch { NotFound => continue }
-        if !item.ends_with(")") { continue }
-        let inner = parts.after[0..parts.after.len() - 1].clone()
-        let head = parts.before.clone()
-        let alias = ""
-        if (try std.text.split_once(head, ":")) is .Ok(p) { alias = p.before.clone(); head = p.after.clone() }
-        let marks = head.split("!")
-        let target = marks[0].clone()
-        if alias.is_empty() { alias = target.clone() }
-        let hint = marks.slice(1, marks.len()).find({ m => m != "inner" && m != "left" }) ?? ""
-
-        let r = relation(pool, known, table, target, hint)?
-        let near = ident("~${r.table}")?
-        let from = "from \"public\".${ident(r.table)?} $near where ${r.on}"
-        let rest: Vec<(str, str)> = []
-        for f in q.filters {
-            let column = std.text.strip_prefix(f.0, "$alias.") catch { NotFound => std.text.strip_prefix(f.0, "$target.") catch { NotFound => "" } }
-            if column.is_empty() { rest.push(f.clone()); continue }
-            let one = stmt("", [])
-            add_filter(mut one, near, column, f.1)?
-            from.push(" and ${inline(one)?}")
-        }
-        q.filters = rest
-        let rows = "(select ${columns(near, inner, [])?} $from) _r"
-        let value = if r.to_one { "(select row_to_json(_r) from $rows)" } else { "(select coalesce(json_agg(_r), '[]') from $rows)" }
-        q.embeds.push(Embed { item, sql: "$value as ${ident(alias)?}", only: if marks.contains("inner") { "exists (select 1 $from)" } else { "" } })
+/// Finds the relation of everything inside `n`, and names it for the SQL.
+pub fn resolve(pool: sql.pg.Pool, known: Known, schema: str, mut n: Node, depth: u64) needs { Wire } fails { Refusal } {
+    if counts(n) { name_columns(pool, mut n)? }
+    let row = if n.place == n.link.source { ident(n.link.table)? } else { n.place.clone() }
+    for i in 0..n.children.len() {
+        let c = n.children[i].clone()
+        let link = relation(pool, known, schema, n.link.table, c.name, c.hint)?
+        c.place = ident("${link.table}_$depth")?
+        c.label = "${n.link.table}_${result_name(c)}_$depth"
+        link.source = link.source.replace("\u{2}", row)
+        link.on = link.on.replace("\u{1}", c.place).replace("\u{2}", n.place)
+        c.link = link
+        // Each column of a list that is spread becomes a list of its own, and an aggregate groups by each.
+        if c.spread && (!c.link.to_one || counts(n)) { name_columns(pool, mut c)? }
+        resolve(pool, known, schema, mut c, depth + 1)?
+        n.children[i] = c
     }
 }

@@ -1,7 +1,7 @@
 /// Cloning, starting and stopping projects, and the reserve that keeps some ready.
 ///
 /// A project is a directory named after its database port. It holds a copy of the template: `data/`
-/// (a cleanly stopped Postgres data directory), `conf/`, `auth.json`, and `args`, with one Postgres
+/// (a cleanly stopped Postgres data directory), `conf/`, `settings.json`, and `args`, with one Postgres
 /// argument per line. The API listens on the port after the database's.
 namespace vivier
 
