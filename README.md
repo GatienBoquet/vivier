@@ -68,7 +68,7 @@ the shared secret of local projects instead of RSA. Run them yourself:
 
     demo/run.sh
 
-This needs Node, npm, Python 3 and `blood` 0.0.28. It runs the [demo project](demo/supabase) on the real Supabase and on
+This needs Node, npm, Python 3 and `blood` 0.0.30. It runs the [demo project](demo/supabase) on the real Supabase and on
 Vivier, compares their answers, tries to use one-time actions twice, measures both, and writes `demo/results.md`. It takes
 a few minutes, and downloads about 500 MB the first time.
 

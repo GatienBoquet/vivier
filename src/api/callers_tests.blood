@@ -1,0 +1,10 @@
+namespace vivier.api
+
+test "a token with an audience says who it belongs to, until it expires" {
+    provide { crypto.Unaudited } {
+        let token = sign("{\"aud\":\"authenticated\",\"role\":\"authenticated\",\"exp\":2000}") ?? ""
+        assert identify(token, 1000) is .Some(who) && who.role == "authenticated"
+        assert identify(token, 3000) is .None
+        assert identify("${token}x", 1000) is .None
+    }
+}

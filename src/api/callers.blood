@@ -17,13 +17,20 @@ priv fn sign(payload: str) -> Option<str> needs { crypto.Crypto } {
     }
 }
 
+/// What a token has to fulfil. Supabase's tokens name an audience, which Blood's `jwt` refuses unless told otherwise.
+priv fn rules(now: i64) -> jwt.Validation {
+    let v = jwt.Validation.new(.HS256, now)
+    v.audience = .Any
+    v
+}
+
 /// Checks a token or key and says who it belongs to.
 priv fn identify(token: str, now: i64) -> Option<Caller> needs { crypto.Crypto } {
     if token == PUBLISHABLE_KEY { return .Some(Caller { role: "anon", claims: "{\"role\":\"anon\"}" }) }
     if token == SECRET_KEY { return .Some(Caller { role: "service_role", claims: "{\"role\":\"service_role\"}" }) }
     try {
         let key = jwt.VerifyingKey.hs256(std.bytes.of_str(JWT_SECRET))?
-        let t = jwt.verify(token, key, jwt.Validation.new(.HS256, now))?
+        let t = jwt.verify(token, key, rules(now))?
         let role = std.json.Cursor.new(std.bytes.of_str(t.payload_json)).str_or("role", "anon")?
         Caller { role, claims: t.payload_json.clone() }
     }

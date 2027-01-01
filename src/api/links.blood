@@ -62,7 +62,7 @@ priv fn check_link(s: Store, req: http.Request, path: str, scope: str) -> Link n
     let token = asked(req, "token") ?? fail bad_request("querystring must have required property 'token'")
     let (url, kind, link): (str, str, Link) = try {
         let key = jwt.VerifyingKey.hs256(std.bytes.of_str(JWT_SECRET))?
-        let c = std.json.Cursor.new(std.bytes.of_str(jwt.verify(token, key, jwt.Validation.new(.HS256, s.now))?.payload_json))
+        let c = std.json.Cursor.new(std.bytes.of_str(jwt.verify(token, key, rules(s.now))?.payload_json))
         (c.str_or("url", "")?, c.str_or("scope", "")?, Link { until: c.i64_or("exp", 0)?, owner: c.str_or("owner", "")?, replace: c.bool_or("upsert", false)? })
     } catch {
         jwt.Error.Expired { .. } => fail storage_error(400, "InvalidJWT", "InvalidJWT", "\"exp\" claim timestamp check failed")
